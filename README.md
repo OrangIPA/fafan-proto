@@ -1,0 +1,256 @@
+# fafan
+
+A small, fast reference board for **images and videos** — a PureRef-style
+infinite canvas built in C with SDL3 and FFmpeg.
+
+Drop media anywhere in the window, arrange it freely, and **link multiple videos
+to the same media time** for side-by-side comparison.
+
+![fafan showing three time-synced videos and two images](docs/screenshot.png)
+
+## Features
+
+- **Drag & drop** files or whole folders from your file manager. Images and
+  videos are placed where you drop them.
+- **Infinite canvas** with smooth zoom at the cursor, panning, box selection,
+  free item placement, stacking order, and item resizing.
+- **Videos play with audio** and share one clock, so linked clips do not drift
+  apart.
+- **Time sync**: select two or more videos, press `S`, and they jump to the
+  anchor video's current time. From then on, play, pause, seek, scrub, and
+  frame-step commands apply to the whole group. Synced items get a coloured
+  border and badge.
+- **Images** (PNG/JPEG/WebP/BMP/TIFF/AVIF, transparent PNGs included) and
+  **animated GIF/APNG** clips.
+- **Frame stepping** with `,` / `.` or `Alt+Left` / `Alt+Right`.
+- **Loop and mute** per clip, clickable in the hover HUD.
+- Per-video scrub bar with live time preview.
+- BMP snapshots of the whole board with `F12`.
+- Native **Wayland** window and drag & drop via SDL3; also runs on X11.
+- Native **Windows** build (MSYS2/MinGW or MSVC + vcpkg).
+- No external UI toolkit, no SDL_image, no SDL_ttf. Just SDL3 + FFmpeg.
+
+## Build
+
+Requirements:
+
+- C11 compiler (GCC, Clang, or MSVC)
+- CMake ≥ 3.21, Ninja (or any CMake generator), pkg-config (Linux/Unix)
+- SDL3 ≥ 3.2 (development files)
+- FFmpeg ≥ 6 (tested with 8.1) development libraries: `libavformat`,
+  `libavcodec`, `libavutil`, `libswscale`, `libswresample`
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/fafan
+```
+
+### Linux
+
+Fedora (RPM Fusion is recommended for full codec support):
+
+```sh
+sudo dnf install SDL3-devel ffmpeg-devel gcc cmake ninja-build pkgconf-pkg-config
+```
+
+Ubuntu 25.04+ / Debian testing:
+
+```sh
+sudo apt install libsdl3-dev libavformat-dev libavcodec-dev libavutil-dev \
+                 libswscale-dev libswresample-dev build-essential cmake ninja-build pkg-config
+```
+
+Arch:
+
+```sh
+sudo pacman -S sdl3 ffmpeg base-devel cmake ninja pkgconf
+```
+
+The app uses SDL3's default video driver, which is Wayland on Wayland sessions.
+You can force it with `SDL_VIDEODRIVER=wayland ./build/fafan` or fall back to
+XWayland with `SDL_VIDEODRIVER=x11 ./build/fafan`.
+
+**Wayland drag & drop** is handled natively by SDL3 through the compositor's
+XDG drag-and-drop protocol, so files can be dragged from Nautilus, Dolphin,
+Thunar, etc. If a particular file manager does not start a drag, try another one
+or open the files with `O`.
+
+### Windows
+
+**MSYS2 UCRT64 (recommended):**
+
+```sh
+pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,sdl3,ffmpeg}
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFFMPEG_ROOT=/ucrt64
+cmake --build build
+./build/fafan.exe
+```
+
+Run it from the UCRT64 shell so the SDL3/FFmpeg DLLs on `PATH` are found. For a
+standalone folder, copy every DLL reported by `ntldd -R build/fafan.exe` (install
+`mingw-w64-ucrt-x86_64-ntldd`) next to the exe.
+
+Build with `-DFAFAN_CONSOLE=ON` to keep a console attached for logs and test
+output. By default the Windows build is a GUI-subsystem app.
+
+**MSVC + vcpkg:**
+
+```bat
+vcpkg install sdl3:x64-windows ffmpeg:x64-windows
+cmake -S . -B build -A x64 ^
+  -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
+  -DFFMPEG_ROOT=%VCPKG_ROOT%/installed/x64-windows ^
+  -DFAFAN_BUNDLE_WINDOWS_DLLS=ON
+cmake --build build --config Release
+```
+
+With `FAFAN_BUNDLE_WINDOWS_DLLS=ON`, the whole `bin/` folder of your FFmpeg
+prefix (which also contains SDL3's DLL when using vcpkg) is copied next to
+`fafan.exe`. Otherwise deploy the required DLLs manually (SDL3, avformat,
+avcodec, avutil, swscale, swresample and their codec dependencies).
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| Drag empty canvas | Pan the board |
+| Middle / right drag | Pan the board |
+| Scroll | Zoom around the cursor |
+| `Ctrl` + scroll over an item | Resize that item |
+| Drag an item | Move the whole selection |
+| `Shift` + drag empty | Box selection (adds to selection) |
+| Double-click a video | Play / pause its sync group |
+| `Space` | Play / pause selected videos (all if nothing is selected) |
+| `Left` / `Right` | Seek 5 seconds (with `Shift`: 1 second) |
+| `Alt` + `Left` / `Right`, `,` / `.` | Step one frame |
+| `Home` / `End` | Jump to start / end |
+| `S` | Sync selected videos to the anchor's time |
+| `Shift` + `S` | Sync selected videos to 0:00 |
+| `U` | Unlink selected videos from their sync group |
+| `L` | Toggle loop |
+| `M` | Toggle mute |
+| `Delete` / `Backspace` | Remove selected items |
+| `F` | Fit selection (or everything) in view |
+| `0` | Zoom to 100% |
+| `[` / `]` | Send selection to back / bring to front |
+| `Ctrl` + `A` | Select all |
+| `O` | Open files |
+| `F11` | Fullscreen |
+| `F12` | Save a BMP snapshot of the board |
+| `H` / `F1` | Toggle this help screen |
+| `Esc` | Clear selection, cancel a drag, close the help screen |
+
+## Time sync
+
+The **anchor** is the last video you clicked. Select two or more videos and press
+`S`:
+
+- Every selected video jumps to the anchor's current media time.
+- The selected videos get a group id, a coloured border, and a `SYNC` badge.
+- The group's play/pause state follows the anchor at the moment of syncing.
+- Subsequent play/pause, seek, scrub, and frame-step commands from any member
+  apply to the whole group. Clocks advance from one shared timestamp, so they do
+  not drift apart.
+- Only the anchor's audio stays unmuted after syncing. Press `M` to unmute
+  other clips.
+- `Shift+S` aligns the group at 0:00 instead of the anchor's time.
+- `U` unlinks selected videos; they keep their current position and time.
+
+Videos with different frame rates are aligned by media time and display the
+nearest available frame. Different durations are clamped individually.
+
+## Testing
+
+The binary has a self test that loads media, decodes, syncs, plays, seeks,
+steps, and writes a screenshot:
+
+```sh
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy ./build/fafan --test \
+  --screenshot /tmp/fafan-test.bmp clip1.mp4 clip2.mp4 image.png
+```
+
+It prints a single summary line and exits non-zero on failure. This is what the
+GitHub Actions workflow runs on Linux and Windows.
+
+Other useful flags:
+
+```sh
+./build/fafan --screenshot board.bmp --frames 120 clip.mp4 image.jpg
+./build/fafan --size 1600x1000 clip.mp4
+./build/fafan --fullscreen clip.mp4
+```
+
+For diagnostics, `FAFAN_NO_NV12=1` forces RGBA frame uploads instead of NV12.
+
+Generate a small local sample set with:
+
+```sh
+scripts/make-samples.sh /tmp/fafan-samples
+```
+
+## Troubleshooting
+
+- **CMake cannot find SDL3/FFmpeg** – install the development packages listed
+  above. If they live in a custom prefix, set `PKG_CONFIG_PATH` (Linux) or
+  `-DFFMPEG_ROOT=...` (Windows).
+- **A video does not load** – check the terminal log; FFmpeg prints the reason.
+  Fedora's `ffmpeg-free` omits some codecs; RPM Fusion's `ffmpeg` package has the
+  full set.
+- **Windows: missing DLL** – copy `SDL3.dll`, `avformat-*.dll`,
+  `avcodec-*.dll`, `avutil-*.dll`, `swscale-*.dll`, and `swresample-*.dll` next
+  to `fafan.exe` (or use vcpkg's app-local deployment).
+- **No audio** – the HUD only shows the `M` chip when an audio stream was found.
+  Audio is mixed by SDL through PipeWire/PulseAudio/ALSA on Linux and WASAPI on
+  Windows.
+- **A file name shows `?` characters** – the bitmap HUD font is ASCII-only; the
+  media itself loads normally.
+- **Slow playback with many videos** – decoding is CPU-based. Close unused
+  clips, or lower their source resolution before adding them.
+
+## How it works
+
+```
+src/main.c    window, event loop, CLI
+src/app.c     canvas, selection, transport, sync groups, file loading
+src/render.c  all drawing (items, HUD, help, drop overlay, grid)
+src/media.c   FFmpeg probe/decode, one worker thread per video, audio streams
+src/font.c    5x7 bitmap font atlas (no SDL_ttf)
+src/util.c    paths, time formatting
+```
+
+- **One decode thread per video.** The worker decodes ahead into a small pool of
+  converted frames (NV12 when the renderer supports it, RGBA otherwise), and
+  feeds an SDL audio stream bound to the default output device. The main thread
+  uploads frames that are due and never blocks on decoding.
+- **Playback clocks live on the main thread.** Synced videos are advanced with
+  exactly the same time delta from a shared tick, so they cannot drift relative
+  to each other. A seek is a request to the worker; audio is flushed at the same
+  time.
+- **Images are decoded once** with FFmpeg and cached as an SDL texture.
+- The renderer is plain `SDL_Renderer` (OpenGL on Linux, D3D on Windows). No
+  GPU video decoding yet; textures are capped at 1920 px wide for videos and
+  4096 px for stills.
+
+## Limitations / roadmap
+
+- All UI text uses a 5x7 ASCII bitmap font; non-ASCII characters in file names
+  are shown as `?` (paths still work).
+- CPU video decoding. A few 1080p clips are comfortable; many 4K clips at once
+  will tax the CPU. Hardware decode (VAAPI/D3D11VA) is a natural next step.
+- No board persistence, undo, or video trimming yet.
+- Audio-only files and subtitle tracks are ignored; a file must contain a video
+  stream.
+- Video rotation metadata is not applied.
+- Snapshots are BMP (lossless and dependency-free).
+
+## License
+
+fafan is MIT-licensed; see [LICENSE](LICENSE).
+
+The embedded 5x7 bitmap font comes from the Adafruit GFX Library and is used
+under the BSD license; the full notice is in
+[third_party/font5x7.h](third_party/font5x7.h).
+
+SDL3 is zlib-licensed. FFmpeg is LGPL/GPL depending on how it was built; the
+FFmpeg binaries you link or distribute are your responsibility.

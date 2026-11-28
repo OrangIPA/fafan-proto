@@ -1,0 +1,11 @@
+build/
+build-*/
+out/
+samples/
+*.bmp
+*.o
+*.obj
+*.exe
+.cache/
+.vscode/
+.idea/

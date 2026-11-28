@@ -1,0 +1,651 @@
+#include "app.h"
+#include "util.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static const SDL_Color COL_BG = {17, 17, 21, 255};
+static const SDL_Color COL_TEXT = {235, 235, 242, 255};
+static const SDL_Color COL_MUTED = {148, 148, 164, 255};
+static const SDL_Color COL_DIM = {96, 96, 112, 255};
+static const SDL_Color COL_ACCENT = {110, 168, 254, 255};
+static const SDL_Color COL_TEAL = {94, 214, 194, 255};
+static const SDL_Color COL_PANEL = {26, 26, 32, 242};
+static const SDL_Color COL_PANEL_BORDER = {56, 56, 68, 255};
+static const SDL_Color COL_CHIP = {255, 255, 255, 18};
+static const SDL_Color COL_TRACK = {255, 255, 255, 38};
+static const SDL_Color COL_ERROR = {255, 96, 96, 255};
+
+static void fill_rect(SDL_Renderer *ren, SDL_FRect r, SDL_Color c)
+{
+    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+    SDL_RenderFillRect(ren, &r);
+}
+
+static void stroke_rect(SDL_Renderer *ren, SDL_FRect r, SDL_Color c, float t)
+{
+    fill_rect(ren, (SDL_FRect){r.x, r.y, r.w, t}, c);
+    fill_rect(ren, (SDL_FRect){r.x, r.y + r.h - t, r.w, t}, c);
+    fill_rect(ren, (SDL_FRect){r.x, r.y + t, t, r.h - t * 2.0f}, c);
+    fill_rect(ren, (SDL_FRect){r.x + r.w - t, r.y + t, t, r.h - t * 2.0f}, c);
+}
+
+static SDL_Color with_alpha(SDL_Color c, int alpha)
+{
+    c.a = (Uint8)fafan_clampi(alpha, 0, 255);
+    return c;
+}
+
+static void draw_text(SDL_Renderer *ren, const Font *font, const char *text, float x,
+                      float y, SDL_Color color)
+{
+    font_draw(ren, font, text, x, y, color);
+}
+
+static void draw_text_centered(SDL_Renderer *ren, const Font *font, const char *text,
+                               float cx, float y, SDL_Color color)
+{
+    float w = (float)font_width(font, text);
+    font_draw(ren, font, text, cx - w * 0.5f, y, color);
+}
+
+static void draw_text_right(SDL_Renderer *ren, const Font *font, const char *text,
+                            float right, float y, SDL_Color color)
+{
+    float w = (float)font_width(font, text);
+    font_draw(ren, font, text, right - w, y, color);
+}
+
+static void truncate_text(const Font *font, const char *src, float max_w,
+                          char *dst, size_t dstlen)
+{
+    if (!dst || dstlen == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    int max_chars = (int)(max_w / (float)font->cell_w);
+    int len = (int)strlen(src);
+    if (max_chars <= 0) {
+        dst[0] = '\0';
+        return;
+    }
+    if (len <= max_chars) {
+        fafan_strlcpy(dst, src, dstlen);
+        return;
+    }
+    if (max_chars <= 3) {
+        fafan_strlcpy(dst, "...", dstlen);
+        return;
+    }
+    int keep = max_chars - 3;
+    if (keep > (int)dstlen - 4) {
+        keep = (int)dstlen - 4;
+    }
+    memcpy(dst, src, (size_t)keep);
+    dst[keep] = '\0';
+    fafan_strlcpy(dst + keep, "...", dstlen - (size_t)keep);
+}
+
+static void draw_triangle(SDL_Renderer *ren, float x, float y, float w, float h,
+                          SDL_Color color)
+{
+    SDL_Vertex v[3];
+    SDL_FColor fc = {(float)color.r / 255.0f, (float)color.g / 255.0f,
+                     (float)color.b / 255.0f, (float)color.a / 255.0f};
+    v[0].position = (SDL_FPoint){x, y};
+    v[0].color = fc;
+    v[0].tex_coord = (SDL_FPoint){0, 0};
+    v[1].position = (SDL_FPoint){x, y + h};
+    v[1].color = fc;
+    v[1].tex_coord = (SDL_FPoint){0, 0};
+    v[2].position = (SDL_FPoint){x + w, y + h * 0.5f};
+    v[2].color = fc;
+    v[2].tex_coord = (SDL_FPoint){0, 0};
+    SDL_RenderGeometry(ren, NULL, v, 3, NULL, 0);
+}
+
+static void draw_dashed_rect(SDL_Renderer *ren, SDL_FRect r, SDL_Color color,
+                             float dash, float gap, float thickness)
+{
+    SDL_SetRenderDrawColor(ren, color.r, color.g, color.b, color.a);
+    for (float x = r.x; x < r.x + r.w; x += dash + gap) {
+        float w = fminf(dash, r.x + r.w - x);
+        if (w > 0) {
+            SDL_RenderFillRect(ren, &(SDL_FRect){x, r.y, w, thickness});
+            SDL_RenderFillRect(ren, &(SDL_FRect){x, r.y + r.h - thickness, w, thickness});
+        }
+    }
+    for (float y = r.y; y < r.y + r.h; y += dash + gap) {
+        float h = fminf(dash, r.y + r.h - y);
+        if (h > 0) {
+            SDL_RenderFillRect(ren, &(SDL_FRect){r.x, y, thickness, h});
+            SDL_RenderFillRect(ren, &(SDL_FRect){r.x + r.w - thickness, y, thickness, h});
+        }
+    }
+}
+
+static void draw_panel(SDL_Renderer *ren, SDL_FRect r, SDL_Color bg, SDL_Color border)
+{
+    fill_rect(ren, r, bg);
+    stroke_rect(ren, r, border, 1.0f);
+}
+
+static void draw_grid(App *a)
+{
+    float spacing = 64.0f;
+    while (spacing * a->zoom < 26.0f && spacing < 65536.0f) {
+        spacing *= 4.0f;
+    }
+    float step = spacing * a->zoom;
+    if (step < 10.0f) {
+        return;
+    }
+    float ox = fmodf(a->pan_x, step);
+    if (ox < 0.0f) {
+        ox += step;
+    }
+    float oy = fmodf(a->pan_y, step);
+    if (oy < 0.0f) {
+        oy += step;
+    }
+    SDL_SetRenderDrawColor(a->renderer, 58, 58, 72, 150);
+    for (float x = ox; x < (float)a->win_w; x += step) {
+        for (float y = oy; y < (float)a->win_h; y += step) {
+            SDL_RenderFillRect(a->renderer, &(SDL_FRect){x, y, 2.0f, 2.0f});
+        }
+    }
+}
+
+static void render_sync_badge(App *a, MediaItem *m, SDL_FRect r)
+{
+    int group = m->sync_group;
+    if (group <= 0 || app_group_size(a, group) < 2 || r.w < 90.0f) {
+        return;
+    }
+    SDL_Color gc = app_group_color(group);
+    const char *label = "SYNC";
+    float tw = (float)font_width(a->font_ui, label);
+    float by = r.y - 28.0f;
+    if (by < 50.0f) {
+        by = r.y + 8.0f;
+    }
+    SDL_FRect badge = {r.x - 1.0f, by, tw + 14.0f, 24.0f};
+    fill_rect(a->renderer, badge, gc);
+    draw_text(a->renderer, a->font_ui, label, badge.x + 7.0f, badge.y + 4.0f,
+              (SDL_Color){20, 20, 24, 255});
+}
+
+static void draw_chip(App *a, SDL_FRect r, const char *label, bool active,
+                      SDL_Color active_color)
+{
+    SDL_Color bg = active ? with_alpha(active_color, 46) : COL_CHIP;
+    SDL_Color border = active ? active_color : with_alpha(COL_TEXT, 40);
+    fill_rect(a->renderer, r, bg);
+    stroke_rect(a->renderer, r, border, 1.0f);
+    float tw = (float)font_width(a->font_ui, label);
+    draw_text(a->renderer, a->font_ui, label, r.x + (r.w - tw) * 0.5f, r.y + 3.0f,
+              active ? active_color : COL_MUTED);
+}
+
+static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible)
+{
+    if (!hud_visible) {
+        if (m->duration > 0.0) {
+            float progress = (float)(m->time / m->duration);
+            progress = fafan_clampf(progress, 0.0f, 1.0f);
+            fill_rect(a->renderer, (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w, 4.0f},
+                      COL_TRACK);
+            fill_rect(a->renderer,
+                      (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w * progress, 4.0f}, COL_TEAL);
+        }
+        return;
+    }
+
+    SDL_FRect strip = {r.x, r.y + r.h - 35.0f, r.w, 35.0f};
+    fill_rect(a->renderer, strip, (SDL_Color){12, 12, 16, 205});
+
+    SDL_FRect play, mute, loop, bar;
+    app_item_hud_rects(a, m, &play, &mute, &loop, &bar);
+    fill_rect(a->renderer, play, COL_CHIP);
+    stroke_rect(a->renderer, play, with_alpha(COL_TEXT, 55), 1.0f);
+    if (m->playing) {
+        fill_rect(a->renderer, (SDL_FRect){play.x + 8.0f, play.y + 6.0f, 3.0f, 12.0f},
+                  COL_TEXT);
+        fill_rect(a->renderer, (SDL_FRect){play.x + 14.0f, play.y + 6.0f, 3.0f, 12.0f},
+                  COL_TEXT);
+    } else {
+        draw_triangle(a->renderer, play.x + 8.0f, play.y + 6.0f, 10.0f, 12.0f, COL_TEXT);
+    }
+
+    char cur[32];
+    char dur[32];
+    char timebuf[80];
+    fafan_format_time(m->time, cur, sizeof(cur));
+    if (m->duration > 0.0) {
+        fafan_format_time(m->duration, dur, sizeof(dur));
+        if (r.w > 420.0f) {
+            SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s", cur, dur);
+        } else {
+            SDL_snprintf(timebuf, sizeof(timebuf), "%s", cur);
+        }
+    } else {
+        SDL_snprintf(timebuf, sizeof(timebuf), "%s", cur);
+    }
+    draw_text(a->renderer, a->font_ui, timebuf, play.x + play.w + 9.0f, strip.y + 9.0f,
+              COL_TEXT);
+
+    if (loop.w > 0.0f) {
+        draw_chip(a, loop, "L", m->loop, COL_TEAL);
+    }
+    if (mute.w > 0.0f) {
+        draw_chip(a, mute, "M", !m->muted, COL_ACCENT);
+    }
+
+    if (m->decode_failed) {
+        const char *msg = "decode error";
+        draw_text(a->renderer, a->font_ui, msg, r.x + 10.0f, r.y + 10.0f, COL_ERROR);
+    }
+
+    if (m->duration > 0.0) {
+        float progress = (float)(m->time / m->duration);
+        progress = fafan_clampf(progress, 0.0f, 1.0f);
+        fill_rect(a->renderer, (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w, 4.0f}, COL_TRACK);
+        fill_rect(a->renderer,
+                  (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w * progress, 4.0f}, COL_TEAL);
+    }
+}
+
+static void render_item(App *a, MediaItem *m)
+{
+    SDL_FRect r;
+    app_item_screen_rect(a, m, &r);
+    if (r.x > (float)a->win_w || r.y > (float)a->win_h || r.x + r.w < 0.0f ||
+        r.y + r.h < 0.0f) {
+        return;
+    }
+
+    bool hovered = (m == a->hover);
+    bool selected = m->selected;
+
+    if (r.w > 40.0f && r.h > 40.0f) {
+        fill_rect(a->renderer, (SDL_FRect){r.x + 7.0f, r.y + 7.0f, r.w, r.h},
+                  (SDL_Color){0, 0, 0, 70});
+        fill_rect(a->renderer, (SDL_FRect){r.x + 3.0f, r.y + 3.0f, r.w, r.h},
+                  (SDL_Color){0, 0, 0, 55});
+    }
+
+    if (m->texture) {
+        SDL_RenderTexture(a->renderer, m->texture, NULL, &r);
+    } else {
+        fill_rect(a->renderer, r, (SDL_Color){31, 31, 38, 255});
+        SDL_Color border = m->decode_failed ? COL_ERROR : COL_PANEL_BORDER;
+        stroke_rect(a->renderer, r, border, 2.0f);
+
+        char namebuf[128];
+        truncate_text(a->font_ui, m->name, r.w - 24.0f, namebuf, sizeof(namebuf));
+        draw_text(a->renderer, a->font_ui, namebuf, r.x + 12.0f, r.y + 12.0f, COL_TEXT);
+
+        float cy = r.y + r.h * 0.5f - 10.0f;
+        if (m->decode_failed) {
+            draw_text_centered(a->renderer, a->font_ui, "could not decode", r.x + r.w * 0.5f,
+                               cy - 10.0f, COL_ERROR);
+            char ebuf[128];
+            truncate_text(a->font_small, m->error, r.w - 24.0f, ebuf, sizeof(ebuf));
+            draw_text_centered(a->renderer, a->font_small, ebuf, r.x + r.w * 0.5f,
+                               cy + 14.0f, COL_MUTED);
+        } else {
+            int dots = (int)((a->now_ns / SDL_NS_PER_MS / 300) % 4);
+            char load[64];
+            SDL_snprintf(load, sizeof(load), "decoding%.*s", dots, "...");
+            draw_text_centered(a->renderer, a->font_ui, load, r.x + r.w * 0.5f, cy,
+                               COL_MUTED);
+        }
+    }
+
+    if (hovered && !selected) {
+        stroke_rect(a->renderer, (SDL_FRect){r.x - 1.0f, r.y - 1.0f, r.w + 2.0f,
+                                             r.h + 2.0f},
+                    with_alpha(COL_TEXT, 110), 1.0f);
+    }
+    if (selected) {
+        stroke_rect(a->renderer, (SDL_FRect){r.x - 2.0f, r.y - 2.0f, r.w + 4.0f,
+                                             r.h + 4.0f},
+                    COL_ACCENT, 2.0f);
+    }
+    if (m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2) {
+        SDL_Color gc = app_group_color(m->sync_group);
+        stroke_rect(a->renderer, (SDL_FRect){r.x - 5.0f, r.y - 5.0f, r.w + 10.0f,
+                                             r.h + 10.0f},
+                    gc, 3.0f);
+    }
+
+    if (m->is_video) {
+        bool hud_visible = app_item_hud_visible(a, m);
+        render_video_hud(a, m, r, hud_visible);
+
+        if (hovered && m->duration > 0.0) {
+            SDL_FRect play, mute, loop, bar;
+            app_item_hud_rects(a, m, &play, &mute, &loop, &bar);
+            SDL_FRect bar_hit = {bar.x - 2.0f, bar.y - 6.0f, bar.w + 4.0f, bar.h + 10.0f};
+            if (bar.w > 0.0f && a->mouse_x >= bar_hit.x && a->mouse_x <= bar_hit.x + bar_hit.w &&
+                a->mouse_y >= bar_hit.y && a->mouse_y <= bar_hit.y + bar_hit.h) {
+                float frac = (a->mouse_x - r.x) / fmaxf(r.w, 1.0f);
+                frac = fafan_clampf(frac, 0.0f, 1.0f);
+                double t = (double)frac * m->duration;
+                char tb[32];
+                fafan_format_time(t, tb, sizeof(tb));
+                float tw = (float)font_width(a->font_ui, tb);
+                SDL_FRect tip = {a->mouse_x - (tw + 16.0f) * 0.5f, bar.y - 30.0f,
+                                 tw + 16.0f, 24.0f};
+                tip.x = fafan_clampf(tip.x, r.x, r.x + r.w - tip.w);
+                fill_rect(a->renderer, tip, (SDL_Color){12, 12, 16, 235});
+                stroke_rect(a->renderer, tip, with_alpha(COL_TEXT, 50), 1.0f);
+                draw_text(a->renderer, a->font_ui, tb, tip.x + 8.0f, tip.y + 4.0f, COL_TEXT);
+                fill_rect(a->renderer, (SDL_FRect){a->mouse_x - 1.0f, bar.y - 16.0f, 2.0f,
+                                                   16.0f},
+                          COL_ACCENT);
+            }
+        }
+    }
+}
+
+static void render_empty_state(App *a)
+{
+    if (a->item_count > 0) {
+        return;
+    }
+    float bw = fminf(600.0f, (float)a->win_w - 80.0f);
+    float bh = fminf(270.0f, (float)a->win_h - 160.0f);
+    SDL_FRect box = {(float)a->win_w * 0.5f - bw * 0.5f,
+                     (float)a->win_h * 0.5f - bh * 0.5f - 10.0f, bw, bh};
+    SDL_Color border = a->drop_active ? COL_TEAL : with_alpha(COL_TEXT, 60);
+    draw_dashed_rect(a->renderer, box, border, 12.0f, 8.0f, 2.0f);
+
+    float cx = box.x + box.w * 0.5f;
+    SDL_Color plus = a->drop_active ? COL_TEAL : with_alpha(COL_TEXT, 120);
+    fill_rect(a->renderer, (SDL_FRect){cx - 23.0f, box.y + 40.0f, 46.0f, 6.0f}, plus);
+    fill_rect(a->renderer, (SDL_FRect){cx - 3.0f, box.y + 20.0f, 6.0f, 46.0f}, plus);
+
+    draw_text_centered(a->renderer, a->font_big, "Drop images & videos here", cx,
+                       box.y + 88.0f, COL_TEXT);
+    draw_text_centered(a->renderer, a->font_ui, "or press O to open files", cx,
+                       box.y + 124.0f, COL_MUTED);
+    draw_text_centered(a->renderer, a->font_ui, "MP4  MKV  MOV  WEBM  GIF  PNG  JPG  WEBP",
+                       cx, box.y + box.h - 72.0f, COL_DIM);
+    draw_text_centered(a->renderer, a->font_ui,
+                       "Select 2+ videos and press S to sync their time", cx,
+                       box.y + box.h - 44.0f, COL_DIM);
+}
+
+static void render_bars(App *a)
+{
+    SDL_FRect top = {0, 0, (float)a->win_w, 44.0f};
+    fill_rect(a->renderer, top, COL_PANEL);
+    fill_rect(a->renderer, (SDL_FRect){0, 43.0f, (float)a->win_w, 1.0f}, COL_PANEL_BORDER);
+
+    fill_rect(a->renderer, (SDL_FRect){16.0f, 15.0f, 14.0f, 14.0f}, COL_TEAL);
+    fill_rect(a->renderer, (SDL_FRect){20.0f, 19.0f, 6.0f, 6.0f}, COL_BG);
+    draw_text(a->renderer, a->font_big, "fafan", 38.0f, 10.0f, COL_TEXT);
+    draw_text(a->renderer, a->font_ui, "reference board", 38.0f + 5.0f * 18.0f + 12.0f,
+              15.0f, COL_DIM);
+
+    char right[512];
+    if (a->hover) {
+        MediaItem *m = a->hover;
+        char meta[256];
+        if (m->is_video) {
+            char dur[32];
+            if (m->duration > 0.0) {
+                fafan_format_time(m->duration, dur, sizeof(dur));
+                SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %s%s", m->src_w, m->src_h,
+                             m->fps, dur,
+                             m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2
+                                 ? "  synced"
+                                 : "");
+            } else {
+                SDL_snprintf(meta, sizeof(meta), "%dx%d  video", m->src_w, m->src_h);
+            }
+            SDL_snprintf(right, sizeof(right), "%s   |   %s", m->name, meta);
+        } else {
+            SDL_snprintf(right, sizeof(right), "%s   |   %dx%d image", m->name, m->src_w,
+                         m->src_h);
+        }
+        fafan_ascii_sanitize(right);
+        char trunc[512];
+        truncate_text(a->font_ui, right, (float)a->win_w - 400.0f, trunc, sizeof(trunc));
+        draw_text_right(a->renderer, a->font_ui, trunc, (float)a->win_w - 16.0f, 15.0f,
+                        COL_MUTED);
+    } else {
+        int sel = app_selected_count(a);
+        if (sel > 0) {
+            SDL_snprintf(right, sizeof(right), "%d item%s   |   %d selected", a->item_count,
+                         a->item_count == 1 ? "" : "s", sel);
+        } else {
+            SDL_snprintf(right, sizeof(right), "%d item%s", a->item_count,
+                         a->item_count == 1 ? "" : "s");
+        }
+        draw_text_right(a->renderer, a->font_ui, right, (float)a->win_w - 16.0f, 15.0f,
+                        COL_MUTED);
+    }
+
+    SDL_FRect bottom = {0, (float)a->win_h - 30.0f, (float)a->win_w, 30.0f};
+    fill_rect(a->renderer, bottom, COL_PANEL);
+    fill_rect(a->renderer, (SDL_FRect){0, (float)a->win_h - 30.0f, (float)a->win_w, 1.0f},
+              COL_PANEL_BORDER);
+
+    const char *hint;
+    if (a->item_count == 0) {
+        hint = "Drag & drop media anywhere   |   O open   |   H help";
+    } else if (app_selected_count(a) > 0) {
+        hint = "Space play / pause   |   Left/Right seek   |   S sync   |   F fit   |   H help";
+    } else {
+        hint = "Space play all   |   S sync videos   |   F fit   |   H help";
+    }
+    draw_text(a->renderer, a->font_ui, hint, 16.0f, (float)a->win_h - 22.0f, COL_MUTED);
+
+    char zoombuf[64];
+    SDL_snprintf(zoombuf, sizeof(zoombuf), "%d%%", (int)lroundf(a->zoom * 100.0f));
+    draw_text_right(a->renderer, a->font_ui, zoombuf, (float)a->win_w - 16.0f,
+                    (float)a->win_h - 22.0f, COL_DIM);
+}
+
+static void render_marquee(App *a)
+{
+    if (a->drag != DRAG_MARQUEE) {
+        return;
+    }
+    SDL_FRect mr = {fminf(a->marquee_x0, a->marquee_x1),
+                    fminf(a->marquee_y0, a->marquee_y1),
+                    fabsf(a->marquee_x1 - a->marquee_x0),
+                    fabsf(a->marquee_y1 - a->marquee_y0)};
+    fill_rect(a->renderer, mr, (SDL_Color){110, 168, 254, 34});
+    stroke_rect(a->renderer, mr, with_alpha(COL_ACCENT, 180), 1.0f);
+}
+
+static void render_drop_overlay(App *a)
+{
+    if (!a->drop_active) {
+        return;
+    }
+    stroke_rect(a->renderer, (SDL_FRect){7.0f, 7.0f, (float)a->win_w - 14.0f,
+                                         (float)a->win_h - 14.0f},
+                COL_TEAL, 3.0f);
+    const char *msg = "Release to add media to the board";
+    float tw = (float)font_width(a->font_ui, msg);
+    SDL_FRect pill = {(float)a->win_w * 0.5f - (tw + 40.0f) * 0.5f, 70.0f,
+                      tw + 40.0f, 42.0f};
+    fill_rect(a->renderer, pill, (SDL_Color){20, 20, 26, 240});
+    stroke_rect(a->renderer, pill, COL_TEAL, 2.0f);
+    draw_text(a->renderer, a->font_ui, msg, pill.x + 20.0f, pill.y + 12.0f, COL_TEXT);
+
+    float x = fafan_clampf(a->drop_x, 20.0f, (float)a->win_w - 20.0f);
+    float y = fafan_clampf(a->drop_y, 60.0f, (float)a->win_h - 40.0f);
+    fill_rect(a->renderer, (SDL_FRect){x - 12.0f, y - 1.0f, 24.0f, 2.0f}, COL_TEAL);
+    fill_rect(a->renderer, (SDL_FRect){x - 1.0f, y - 12.0f, 2.0f, 24.0f}, COL_TEAL);
+}
+
+static void render_toast(App *a)
+{
+    if (!a->toast[0] || a->now_ns >= a->toast_until_ns) {
+        return;
+    }
+    uint64_t left = a->toast_until_ns - a->now_ns;
+    int alpha = 255;
+    if (left < fafan_seconds_to_ns(0.6)) {
+        alpha = (int)(255.0 * (double)left / (double)fafan_seconds_to_ns(0.6));
+    }
+    char text[512];
+    truncate_text(a->font_ui, a->toast, (float)a->win_w - 120.0f, text, sizeof(text));
+    float tw = (float)font_width(a->font_ui, text);
+    SDL_FRect box = {(float)a->win_w * 0.5f - (tw + 36.0f) * 0.5f,
+                     (float)a->win_h - 78.0f, tw + 36.0f, 36.0f};
+    fill_rect(a->renderer, box, with_alpha((SDL_Color){22, 22, 28, 242}, alpha));
+    stroke_rect(a->renderer, box, with_alpha(COL_PANEL_BORDER, alpha), 1.0f);
+    font_draw_alpha(a->renderer, a->font_ui, text, box.x + 18.0f, box.y + 10.0f, COL_TEXT,
+                    (Uint8)alpha);
+}
+
+static void help_line2(App *a, float x, float y, const char *key, const char *desc,
+                       float key_off)
+{
+    draw_text(a->renderer, a->font_ui, key, x, y, COL_TEXT);
+    draw_text(a->renderer, a->font_ui, desc, x + key_off, y, COL_MUTED);
+}
+
+static void render_help(App *a)
+{
+    if (!a->show_help) {
+        return;
+    }
+    fill_rect(a->renderer, (SDL_FRect){0, 0, (float)a->win_w, (float)a->win_h},
+              (SDL_Color){0, 0, 0, 170});
+
+    float pw = fminf(900.0f, (float)a->win_w - 40.0f);
+    float ph = fminf(480.0f, (float)a->win_h - 40.0f);
+    SDL_FRect panel = {(float)a->win_w * 0.5f - pw * 0.5f,
+                       (float)a->win_h * 0.5f - ph * 0.5f, pw, ph};
+    draw_panel(a->renderer, panel, (SDL_Color){22, 22, 28, 252}, COL_PANEL_BORDER);
+
+    draw_text(a->renderer, a->font_big, "fafan controls", panel.x + 24.0f, panel.y + 20.0f,
+              COL_TEAL);
+    draw_text_right(a->renderer, a->font_ui, "H or Esc to close", panel.x + panel.w - 24.0f,
+                    panel.y + 27.0f, COL_DIM);
+
+    float col1 = panel.x + 26.0f;
+    float col2 = panel.x + panel.w * 0.5f + 8.0f;
+    float y = panel.y + 72.0f;
+    const float lh = 20.0f;
+    const float key_off = 176.0f;
+
+    draw_text(a->renderer, a->font_ui, "MOUSE", col1, y, COL_ACCENT);
+    y += lh + 2.0f;
+    help_line2(a, col1, y, "drag empty", "pan board", key_off);
+    y += lh;
+    help_line2(a, col1, y, "drag item", "move selection", key_off);
+    y += lh;
+    help_line2(a, col1, y, "middle / right", "pan board", key_off);
+    y += lh;
+    help_line2(a, col1, y, "scroll", "zoom at cursor", key_off);
+    y += lh;
+    help_line2(a, col1, y, "shift + drag", "box select", key_off);
+    y += lh;
+    help_line2(a, col1, y, "ctrl + scroll", "resize item", key_off);
+    y += lh;
+    help_line2(a, col1, y, "double click", "play / pause", key_off);
+    y += lh + 14.0f;
+
+    draw_text(a->renderer, a->font_ui, "BOARD", col1, y, COL_ACCENT);
+    y += lh + 2.0f;
+    help_line2(a, col1, y, "F", "fit selection / all", key_off);
+    y += lh;
+    help_line2(a, col1, y, "0", "zoom to 100%", key_off);
+    y += lh;
+    help_line2(a, col1, y, "[  ]", "send back / front", key_off);
+    y += lh;
+    help_line2(a, col1, y, "ctrl + A", "select all", key_off);
+    y += lh;
+    help_line2(a, col1, y, "delete", "remove selected", key_off);
+    y += lh;
+    help_line2(a, col1, y, "O", "open files", key_off);
+    y += lh;
+    help_line2(a, col1, y, "F11 / F12", "fullscreen / snapshot", key_off);
+    y += lh;
+
+    y = panel.y + 72.0f;
+    draw_text(a->renderer, a->font_ui, "PLAYBACK", col2, y, COL_ACCENT);
+    y += lh + 2.0f;
+    help_line2(a, col2, y, "space", "play / pause", key_off);
+    y += lh;
+    help_line2(a, col2, y, "left / right", "seek 5 seconds", key_off);
+    y += lh;
+    help_line2(a, col2, y, "shift + arrows", "seek 1 second", key_off);
+    y += lh;
+    help_line2(a, col2, y, "alt + arrows", "step one frame", key_off);
+    y += lh;
+    help_line2(a, col2, y, ",  .", "step one frame", key_off);
+    y += lh;
+    help_line2(a, col2, y, "home / end", "start / end", key_off);
+    y += lh + 14.0f;
+
+    draw_text(a->renderer, a->font_ui, "TIME SYNC", col2, y, COL_ACCENT);
+    y += lh + 2.0f;
+    help_line2(a, col2, y, "S", "sync to anchor", key_off);
+    y += lh;
+    help_line2(a, col2, y, "shift + S", "sync to 0:00", key_off);
+    y += lh;
+    help_line2(a, col2, y, "U", "unlink selected", key_off);
+    y += lh;
+    help_line2(a, col2, y, "L  /  M", "loop / mute", key_off);
+    y += lh + 8.0f;
+    draw_text(a->renderer, a->font_ui,
+              "Last clicked video = anchor.", col2, y, COL_DIM);
+    y += lh;
+    draw_text(a->renderer, a->font_ui,
+              "Synced clips share media time.", col2, y, COL_DIM);
+    y += lh;
+    draw_text(a->renderer, a->font_ui,
+              "Only anchor audio is unmuted.", col2, y, COL_DIM);
+    y += lh;
+
+    draw_text(a->renderer, a->font_small,
+              "fafan " FAFAN_VERSION "  -  SDL3 + FFmpeg  -  drag & drop, compare, sync",
+              panel.x + 24.0f, panel.y + panel.h - 24.0f, COL_DIM);
+}
+
+void app_render(App *a)
+{
+    SDL_SetRenderDrawColor(a->renderer, COL_BG.r, COL_BG.g, COL_BG.b, 255);
+    SDL_RenderClear(a->renderer);
+
+    draw_grid(a);
+    for (int i = 0; i < a->item_count; i++) {
+        render_item(a, a->items[i]);
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        SDL_FRect r;
+        app_item_screen_rect(a, a->items[i], &r);
+        if (a->items[i]->sync_group > 0) {
+            render_sync_badge(a, a->items[i], r);
+        }
+    }
+
+    render_empty_state(a);
+    render_marquee(a);
+    render_drop_overlay(a);
+    render_bars(a);
+    render_toast(a);
+    render_help(a);
+
+    if (a->screenshot_pending) {
+        a->screenshot_pending = false;
+        if (app_save_screenshot(a, a->screenshot_path)) {
+            app_toast(a, "Saved %s", a->screenshot_path);
+        } else {
+            app_toast(a, "Snapshot failed: %s", SDL_GetError());
+        }
+    }
+}

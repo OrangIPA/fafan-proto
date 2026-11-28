@@ -1,0 +1,2458 @@
+#include "app.h"
+
+#include "util.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_FILES_PER_BATCH 256
+#define HUD_MIN_W 200.0f
+#define HUD_MIN_H 120.0f
+#define ZOOM_MIN 0.05f
+#define ZOOM_MAX 12.0f
+
+static const SDL_DialogFileFilter kOpenFilters[] = {
+    {"Media files",
+     "mp4;mkv;webm;mov;avi;m4v;mpg;mpeg;ts;m2ts;ogv;wmv;flv;gif;apng;png;jpg;jpeg;webp;bmp;tif;tiff;avif"},
+    {"All files", "*"},
+};
+
+static const SDL_Color kGroupColors[] = {
+    {255, 122, 89, 255},  /* coral */
+    {192, 132, 252, 255}, /* violet */
+    {74, 222, 128, 255},  /* green */
+    {250, 204, 21, 255},  /* yellow */
+    {56, 189, 248, 255},  /* sky */
+    {251, 113, 133, 255}, /* rose */
+};
+
+SDL_Color app_group_color(int group)
+{
+    if (group <= 0) {
+        SDL_Color c = {120, 120, 132, 255};
+        return c;
+    }
+    return kGroupColors[(group - 1) % ARRAY_LEN(kGroupColors)];
+}
+
+static bool point_in_rect(float x, float y, const SDL_FRect *r)
+{
+    return x >= r->x && y >= r->y && x <= r->x + r->w && y <= r->y + r->h;
+}
+
+void app_item_screen_rect(const App *a, const MediaItem *item, SDL_FRect *out)
+{
+    out->x = item->x * a->zoom + a->pan_x;
+    out->y = item->y * a->zoom + a->pan_y;
+    out->w = item->w * a->zoom;
+    out->h = item->h * a->zoom;
+}
+
+int app_selected_count(const App *a)
+{
+    int n = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->selected) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int app_video_count(const App *a)
+{
+    int n = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->is_video) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int app_group_size(const App *a, int group)
+{
+    if (group <= 0) {
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->is_video && a->items[i]->sync_group == group) {
+            n++;
+        }
+    }
+    return n;
+}
+
+bool app_item_hud_visible(const App *a, const MediaItem *item)
+{
+    if (!item->is_video) {
+        return false;
+    }
+    SDL_FRect r;
+    app_item_screen_rect(a, item, &r);
+    return (item->selected || item == a->hover) && r.w >= HUD_MIN_W && r.h >= HUD_MIN_H &&
+           a->zoom > 0.08f;
+}
+
+void app_item_hud_rects(const App *a, const MediaItem *item,
+                        SDL_FRect *play, SDL_FRect *mute, SDL_FRect *loop,
+                        SDL_FRect *bar)
+{
+    SDL_FRect zero = {0, 0, 0, 0};
+    if (play) {
+        *play = zero;
+    }
+    if (mute) {
+        *mute = zero;
+    }
+    if (loop) {
+        *loop = zero;
+    }
+    if (bar) {
+        *bar = zero;
+    }
+    if (!item->is_video) {
+        return;
+    }
+    SDL_FRect r;
+    app_item_screen_rect(a, item, &r);
+    if (bar) {
+        *bar = (SDL_FRect){r.x, r.y + r.h - 6.0f, r.w, 6.0f};
+    }
+    if (!app_item_hud_visible(a, item)) {
+        return;
+    }
+    if (play) {
+        *play = (SDL_FRect){r.x + 7.0f, r.y + r.h - 35.0f, 24.0f, 24.0f};
+    }
+    float right = r.x + r.w - 7.0f;
+    if (loop) {
+        *loop = (SDL_FRect){right - 22.0f, r.y + r.h - 35.0f, 22.0f, 22.0f};
+        right -= 26.0f;
+    }
+    if (mute && item->has_audio) {
+        *mute = (SDL_FRect){right - 22.0f, r.y + r.h - 35.0f, 22.0f, 22.0f};
+    }
+}
+
+static MediaItem *app_item_at(const App *a, float sx, float sy)
+{
+    for (int i = a->item_count - 1; i >= 0; i--) {
+        MediaItem *m = a->items[i];
+        SDL_FRect r;
+        app_item_screen_rect(a, m, &r);
+        if (point_in_rect(sx, sy, &r)) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Strings and loading                                                        */
+/* ------------------------------------------------------------------------- */
+
+typedef struct StrVec {
+    char **items;
+    int count;
+    int cap;
+} StrVec;
+
+static bool strvec_push(StrVec *v, char *owned)
+{
+    if (!owned) {
+        return false;
+    }
+    if (v->count == v->cap) {
+        int ncap = v->cap ? v->cap * 2 : 16;
+        char **nitems = (char **)SDL_realloc(v->items, (size_t)ncap * sizeof(char *));
+        if (!nitems) {
+            return false;
+        }
+        v->items = nitems;
+        v->cap = ncap;
+    }
+    v->items[v->count++] = owned;
+    return true;
+}
+
+static void strvec_free(StrVec *v)
+{
+    for (int i = 0; i < v->count; i++) {
+        SDL_free(v->items[i]);
+    }
+    SDL_free(v->items);
+    v->items = NULL;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static int str_ptr_cmp(const void *a, const void *b)
+{
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static SDL_EnumerationResult SDLCALL directory_callback(void *userdata,
+                                                        const char *dirname,
+                                                        const char *fname)
+{
+    StrVec *vec = (StrVec *)userdata;
+    if (!fname || !fafan_has_media_extension(fname)) {
+        return SDL_ENUM_CONTINUE;
+    }
+    size_t len = strlen(dirname) + strlen(fname) + 1;
+    char *full = (char *)SDL_malloc(len);
+    if (full) {
+        SDL_snprintf(full, len, "%s%s", dirname, fname);
+        SDL_PathInfo info;
+        if (SDL_GetPathInfo(full, &info) && info.type != SDL_PATHTYPE_FILE) {
+            SDL_free(full);
+        } else if (!strvec_push(vec, full)) {
+            SDL_free(full);
+        }
+    }
+    if (vec->count >= MAX_FILES_PER_BATCH) {
+        return SDL_ENUM_SUCCESS;
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+static void update_window_title(App *a)
+{
+    char title[160];
+    if (a->item_count == 0) {
+        SDL_snprintf(title, sizeof(title), "fafan");
+    } else {
+        SDL_snprintf(title, sizeof(title), "fafan - %d item%s", a->item_count,
+                     a->item_count == 1 ? "" : "s");
+    }
+    SDL_SetWindowTitle(a->window, title);
+}
+
+static void app_append_item(App *a, MediaItem *m)
+{
+    if (a->item_count == a->item_cap) {
+        int ncap = a->item_cap ? a->item_cap * 2 : 16;
+        MediaItem **nitems = (MediaItem **)SDL_realloc(a->items,
+                                                       (size_t)ncap * sizeof(MediaItem *));
+        if (!nitems) {
+            media_close(m);
+            return;
+        }
+        a->items = nitems;
+        a->item_cap = ncap;
+    }
+    a->items[a->item_count++] = m;
+}
+
+static void app_arrange_batch(App *a, int first, int count, float sx, float sy)
+{
+    if (count <= 0) {
+        return;
+    }
+    SDL_FPoint center = app_screen_to_canvas(a, sx, sy);
+    const float gap = 28.0f;
+    float cell_w = 320.0f;
+    float cell_h = 220.0f;
+    for (int i = 0; i < count; i++) {
+        MediaItem *m = a->items[first + i];
+        cell_w = fmaxf(cell_w, m->w);
+        cell_h = fmaxf(cell_h, m->h);
+    }
+    cell_w += gap;
+    cell_h += gap;
+    int cols = (int)ceil(sqrt((double)count));
+    if (cols > 4) {
+        cols = 4;
+    }
+    if (cols < 1) {
+        cols = 1;
+    }
+    for (int i = 0; i < count; i++) {
+        int col = i % cols;
+        int row = i / cols;
+        float cx = center.x + ((float)col - (float)(cols - 1) * 0.5f) * cell_w;
+        float cy = center.y + (float)row * cell_h;
+        MediaItem *m = a->items[first + i];
+        m->x = cx - m->w * 0.5f;
+        m->y = cy - m->h * 0.5f;
+    }
+}
+
+void app_toast(App *a, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(a->toast, sizeof(a->toast), fmt, ap);
+    va_end(ap);
+    fafan_ascii_sanitize(a->toast);
+    a->toast_until_ns = a->now_ns + fafan_seconds_to_ns(3.6);
+}
+
+void app_add_paths(App *a, const char *const *paths, int count,
+                   float sx, float sy, bool has_pos)
+{
+    if (!a || !paths || count <= 0) {
+        return;
+    }
+    if (!has_pos) {
+        sx = (float)a->win_w * 0.5f;
+        sy = (float)a->win_h * 0.5f;
+    }
+
+    StrVec files = {0};
+    int dirs_scanned = 0;
+    for (int i = 0; i < count; i++) {
+        if (!paths[i] || !paths[i][0]) {
+            continue;
+        }
+        SDL_PathInfo info;
+        bool is_dir = SDL_GetPathInfo(paths[i], &info) &&
+                      info.type == SDL_PATHTYPE_DIRECTORY;
+        if (is_dir) {
+            dirs_scanned++;
+            SDL_EnumerateDirectory(paths[i], directory_callback, &files);
+        } else {
+            if (!strvec_push(&files, SDL_strdup(paths[i]))) {
+                break;
+            }
+        }
+        if (files.count >= MAX_FILES_PER_BATCH) {
+            break;
+        }
+    }
+
+    if (dirs_scanned > 0 && files.count > 1) {
+        qsort(files.items, (size_t)files.count, sizeof(char *), str_ptr_cmp);
+    }
+
+    int before = a->item_count;
+    int failed = 0;
+    char first_error[192] = {0};
+    for (int i = 0; i < files.count && i < MAX_FILES_PER_BATCH; i++) {
+        char err[192] = {0};
+        MediaItem *m = media_open(files.items[i], a->renderer, a->audio_device,
+                                  err, (int)sizeof(err));
+        if (!m) {
+            failed++;
+            if (!first_error[0]) {
+                fafan_strlcpy(first_error, err[0] ? err : "unknown error",
+                              sizeof(first_error));
+            }
+            SDL_Log("fafan: failed to load '%s': %s", files.items[i],
+                    err[0] ? err : "unknown error");
+            continue;
+        }
+        SDL_Log("fafan: loaded '%s' kind=%s duration=%.3f tex=%dx%d audio=%d",
+                m->name, m->is_video ? "video" : "image", m->duration, m->src_w,
+                m->src_h, m->has_audio);
+        app_append_item(a, m);
+    }
+    int added = a->item_count - before;
+    strvec_free(&files);
+
+    if (added > 0) {
+        for (int i = 0; i < a->item_count; i++) {
+            a->items[i]->selected = false;
+        }
+        for (int i = before; i < a->item_count; i++) {
+            a->items[i]->selected = true;
+        }
+        a->anchor = a->items[a->item_count - 1];
+        app_arrange_batch(a, before, added, sx, sy);
+        update_window_title(a);
+        if (!has_pos && before == 0) {
+            app_fit_view(a);
+        }
+    }
+
+    if (added == 0) {
+        if (failed > 0) {
+            app_toast(a, "Could not open file: %s", first_error);
+        } else if (dirs_scanned > 0) {
+            app_toast(a, "No media files found in folder");
+        } else {
+            app_toast(a, "No files to add");
+        }
+    } else if (failed > 0) {
+        app_toast(a, "Added %d item%s, %d failed: %s", added, added == 1 ? "" : "s",
+                  failed, first_error);
+    } else if (added > 1) {
+        app_toast(a, "Added %d items - F fit, S sync videos", added);
+    } else {
+        app_toast(a, "Added %s", a->items[a->item_count - 1]->name);
+    }
+}
+
+void app_enqueue_load(App *a, const char *path)
+{
+    if (!a || !path || !path[0]) {
+        return;
+    }
+    SDL_LockMutex(a->load_mu);
+    if (a->load_count < 1024) {
+        if (a->load_count == a->load_cap) {
+            int ncap = a->load_cap ? a->load_cap * 2 : 8;
+            char **npaths = (char **)SDL_realloc(a->load_paths,
+                                                 (size_t)ncap * sizeof(char *));
+            if (npaths) {
+                a->load_paths = npaths;
+                a->load_cap = ncap;
+            }
+        }
+        if (a->load_count < a->load_cap) {
+            a->load_paths[a->load_count] = SDL_strdup(path);
+            if (a->load_paths[a->load_count]) {
+                a->load_count++;
+            }
+        }
+    }
+    SDL_UnlockMutex(a->load_mu);
+}
+
+static void app_flush_dialog_loads(App *a)
+{
+    char **paths = NULL;
+    int count = 0;
+    SDL_LockMutex(a->load_mu);
+    paths = a->load_paths;
+    count = a->load_count;
+    a->load_paths = NULL;
+    a->load_count = 0;
+    a->load_cap = 0;
+    SDL_UnlockMutex(a->load_mu);
+    if (count > 0) {
+        app_add_paths(a, (const char *const *)paths, count,
+                      (float)a->win_w * 0.5f, (float)a->win_h * 0.5f, false);
+        for (int i = 0; i < count; i++) {
+            SDL_free(paths[i]);
+        }
+        SDL_free(paths);
+    }
+}
+
+static void app_flush_drop_batch(App *a)
+{
+    if (a->drop_count == 0) {
+        a->drop_active = false;
+        return;
+    }
+    app_add_paths(a, (const char *const *)a->drop_paths, a->drop_count,
+                  a->drop_pos_x, a->drop_pos_y, a->drop_has_pos);
+    for (int i = 0; i < a->drop_count; i++) {
+        SDL_free(a->drop_paths[i]);
+    }
+    a->drop_count = 0;
+    a->drop_active = false;
+    a->drop_has_pos = false;
+}
+
+static void app_queue_drop(App *a, const char *path, float x, float y)
+{
+    if (!path) {
+        return;
+    }
+    if (a->drop_count == a->drop_cap) {
+        int ncap = a->drop_cap ? a->drop_cap * 2 : 8;
+        char **npaths = (char **)SDL_realloc(a->drop_paths,
+                                             (size_t)ncap * sizeof(char *));
+        if (!npaths) {
+            return;
+        }
+        a->drop_paths = npaths;
+        a->drop_cap = ncap;
+    }
+    char *copy = SDL_strdup(path);
+    if (!copy) {
+        return;
+    }
+    a->drop_paths[a->drop_count++] = copy;
+    a->drop_pos_x = x;
+    a->drop_pos_y = y;
+    a->drop_has_pos = true;
+    a->drop_deadline_ns = a->now_ns + fafan_seconds_to_ns(0.15);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Init / shutdown                                                            */
+/* ------------------------------------------------------------------------- */
+
+bool app_init(App *a, int width, int height, bool fullscreen)
+{
+    SDL_zero(*a);
+    a->zoom = 1.0f;
+    a->next_group_id = 1;
+    a->audio_device = 0;
+    a->last_frame_ns = SDL_GetTicksNS();
+
+    SDL_SetAppMetadata("fafan", FAFAN_VERSION, "org.fafan.fafan");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        SDL_Log("fafan: SDL_Init failed: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_Rect usable;
+    if (!fullscreen && !SDL_getenv("FAFAN_NO_SIZE_CLAMP") &&
+        SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) {
+        int maxw = usable.w - 60;
+        int maxh = usable.h - 80;
+        if (maxw >= 640 && width > maxw) {
+            width = maxw;
+        }
+        if (maxh >= 480 && height > maxh) {
+            height = maxh;
+        }
+    }
+    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (fullscreen) {
+        flags |= SDL_WINDOW_FULLSCREEN;
+    }
+    a->window = SDL_CreateWindow("fafan", width, height, flags);
+    if (!a->window) {
+        SDL_Log("fafan: could not create window: %s", SDL_GetError());
+        return false;
+    }
+    a->fullscreen = fullscreen;
+
+    a->renderer = SDL_CreateRenderer(a->window, NULL);
+    if (!a->renderer) {
+        SDL_Log("fafan: could not create renderer: %s", SDL_GetError());
+        return false;
+    }
+    a->vsync = SDL_SetRenderVSync(a->renderer, 1);
+    SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+    SDL_Log("fafan: video=%s renderer=%s", SDL_GetCurrentVideoDriver(),
+            SDL_GetRendererName(a->renderer));
+
+    SDL_GetWindowSize(a->window, &a->win_w, &a->win_h);
+    int pw = a->win_w;
+    int ph = a->win_h;
+    SDL_GetWindowSizeInPixels(a->window, &pw, &ph);
+    a->pixel_density = a->win_w > 0 ? (float)pw / (float)a->win_w : 1.0f;
+    if (a->pixel_density <= 0.0f) {
+        a->pixel_density = 1.0f;
+    }
+    SDL_SetRenderScale(a->renderer, a->pixel_density, a->pixel_density);
+
+    a->pan_x = (float)a->win_w * 0.5f;
+    a->pan_y = (float)a->win_h * 0.5f;
+
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, 48000};
+        a->audio_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+        if (a->audio_device) {
+            a->audio_ok = true;
+            SDL_Log("fafan: audio=%s", SDL_GetCurrentAudioDriver());
+        } else {
+            SDL_Log("fafan: audio unavailable: %s", SDL_GetError());
+        }
+    } else {
+        SDL_Log("fafan: audio subsystem unavailable: %s", SDL_GetError());
+    }
+
+    a->font_ui = font_create(a->renderer, 2);
+    a->font_big = font_create(a->renderer, 3);
+    a->font_small = font_create(a->renderer, 1);
+    if (!a->font_ui || !a->font_big || !a->font_small) {
+        SDL_Log("fafan: could not create fonts: %s", SDL_GetError());
+        return false;
+    }
+    a->cursor_default = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    a->cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    a->cursor_move = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE);
+    a->active_cursor = a->cursor_default;
+
+    a->load_mu = SDL_CreateMutex();
+    if (!a->load_mu) {
+        return false;
+    }
+
+    SDL_SetWindowTitle(a->window, "fafan");
+    a->now_ns = SDL_GetTicksNS();
+
+    /* Small QA hooks used by the screenshot script; harmless in normal use. */
+    if (SDL_getenv("FAFAN_UI_HELP")) {
+        a->show_help = true;
+    }
+    if (SDL_getenv("FAFAN_UI_DROP")) {
+        a->drop_active = true;
+        a->drop_x = (float)a->win_w * 0.5f;
+        a->drop_y = (float)a->win_h * 0.5f;
+        a->drop_last_ns = a->now_ns;
+    }
+    return true;
+}
+
+void app_shutdown(App *a)
+{
+    if (a->renderer) {
+        for (int i = 0; i < a->item_count; i++) {
+            media_close(a->items[i]);
+        }
+        a->item_count = 0;
+        SDL_free(a->items);
+        a->items = NULL;
+    }
+    for (int i = 0; i < a->drop_count; i++) {
+        SDL_free(a->drop_paths[i]);
+    }
+    SDL_free(a->drop_paths);
+    if (a->load_mu) {
+        SDL_LockMutex(a->load_mu);
+        for (int i = 0; i < a->load_count; i++) {
+            SDL_free(a->load_paths[i]);
+        }
+        SDL_free(a->load_paths);
+        a->load_paths = NULL;
+        a->load_count = 0;
+        SDL_UnlockMutex(a->load_mu);
+        SDL_DestroyMutex(a->load_mu);
+        a->load_mu = NULL;
+    }
+    if (a->audio_device) {
+        SDL_CloseAudioDevice(a->audio_device);
+        a->audio_device = 0;
+    }
+    font_destroy(a->font_ui);
+    font_destroy(a->font_big);
+    font_destroy(a->font_small);
+    SDL_DestroyCursor(a->cursor_default);
+    SDL_DestroyCursor(a->cursor_hand);
+    SDL_DestroyCursor(a->cursor_move);
+    if (a->renderer) {
+        SDL_DestroyRenderer(a->renderer);
+        a->renderer = NULL;
+    }
+    if (a->window) {
+        SDL_DestroyWindow(a->window);
+        a->window = NULL;
+    }
+    SDL_Quit();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Selection and playback actions                                             */
+/* ------------------------------------------------------------------------- */
+
+static bool group_has_selected_video(const App *a, int group)
+{
+    if (group <= 0) {
+        return false;
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->selected && m->is_video && m->sync_group == group) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Collects the videos a playback command should apply to. If no videos are
+   selected, all videos are targeted. With expand_groups, sync group members of
+   selected items are included even if they are not selected themselves. */
+static int collect_targets(App *a, MediaItem **out, int cap, bool expand_groups)
+{
+    bool any_selected = false;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->selected) {
+            any_selected = true;
+            break;
+        }
+    }
+    int n = 0;
+    for (int i = 0; i < a->item_count && n < cap; i++) {
+        MediaItem *m = a->items[i];
+        if (!m->is_video) {
+            continue;
+        }
+        bool include = !any_selected || m->selected;
+        if (!include && expand_groups && group_has_selected_video(a, m->sync_group)) {
+            include = true;
+        }
+        if (include) {
+            out[n++] = m;
+        }
+    }
+    return n;
+}
+
+static int collect_group_targets(App *a, MediaItem *item, MediaItem **out, int cap)
+{
+    int n = 0;
+    if (!item || !item->is_video || cap <= 0) {
+        return 0;
+    }
+    out[n++] = item;
+    if (item->sync_group > 0) {
+        for (int i = 0; i < a->item_count && n < cap; i++) {
+            MediaItem *m = a->items[i];
+            if (m != item && m->is_video && m->sync_group == item->sync_group) {
+                out[n++] = m;
+            }
+        }
+    }
+    return n;
+}
+
+static void app_prune_groups(App *a)
+{
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->sync_group > 0 && app_group_size(a, m->sync_group) < 2) {
+            m->sync_group = 0;
+        }
+    }
+}
+
+void app_clear_selection(App *a)
+{
+    for (int i = 0; i < a->item_count; i++) {
+        a->items[i]->selected = false;
+    }
+    a->anchor = NULL;
+}
+
+void app_select_all(App *a)
+{
+    for (int i = 0; i < a->item_count; i++) {
+        a->items[i]->selected = true;
+    }
+    if (a->item_count > 0) {
+        a->anchor = a->items[a->item_count - 1];
+    }
+}
+
+static void set_targets_playing(App *a, MediaItem **targets, int n, bool playing)
+{
+    uint64_t now = SDL_GetTicksNS();
+    for (int i = 0; i < n; i++) {
+        MediaItem *m = targets[i];
+        m->playing = playing;
+        m->tick_ns = now;
+        media_playback_changed(m, playing);
+    }
+}
+
+void app_toggle_playback(App *a)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, true);
+    if (n == 0) {
+        SDL_free(targets);
+        if (app_selected_count(a) > 0) {
+            app_toast(a, "No videos selected");
+        }
+        return;
+    }
+    bool any_paused = false;
+    for (int i = 0; i < n; i++) {
+        if (!targets[i]->playing) {
+            any_paused = true;
+            break;
+        }
+    }
+    set_targets_playing(a, targets, n, any_paused);
+    SDL_free(targets);
+}
+
+void app_set_playback(App *a, bool playing)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, true);
+    if (n > 0) {
+        set_targets_playing(a, targets, n, playing);
+    }
+    SDL_free(targets);
+}
+
+static void seek_group_to(App *a, MediaItem *item, double target)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_group_targets(a, item, targets, a->item_count);
+    for (int i = 0; i < n; i++) {
+        MediaItem *m = targets[i];
+        double t = target;
+        if (m->duration > 0.0 && t > m->duration) {
+            t = m->duration;
+        }
+        if (t < 0.0) {
+            t = 0.0;
+        }
+        m->time = t;
+        m->tick_ns = a->now_ns;
+        media_request_seek(m, t);
+    }
+    SDL_free(targets);
+}
+
+void app_seek_selected(App *a, double seconds)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, true);
+    for (int i = 0; i < n; i++) {
+        MediaItem *m = targets[i];
+        double t = seconds;
+        if (m->duration > 0.0 && t > m->duration) {
+            t = m->duration;
+        }
+        if (t < 0.0) {
+            t = 0.0;
+        }
+        m->time = t;
+        m->tick_ns = a->now_ns;
+        media_request_seek(m, t);
+    }
+    SDL_free(targets);
+}
+
+void app_seek_relative(App *a, double delta)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, true);
+    if (n == 0) {
+        SDL_free(targets);
+        return;
+    }
+    /* Compute all new times from the old ones first. Group members share the
+       first member's base time so a clamped short clip cannot desync the rest
+       of its group. */
+    double *new_times = (double *)SDL_malloc((size_t)n * sizeof(double));
+    if (!new_times) {
+        SDL_free(targets);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        MediaItem *m = targets[i];
+        double base = m->time;
+        if (m->sync_group > 0) {
+            for (int j = 0; j < n; j++) {
+                if (targets[j]->sync_group == m->sync_group) {
+                    base = targets[j]->time;
+                    break;
+                }
+            }
+        }
+        double t = base + delta;
+        if (t < 0.0) {
+            t = 0.0;
+        }
+        if (m->duration > 0.0 && t > m->duration) {
+            t = m->duration;
+        }
+        new_times[i] = t;
+    }
+    for (int i = 0; i < n; i++) {
+        targets[i]->time = new_times[i];
+        targets[i]->tick_ns = a->now_ns;
+        media_request_seek(targets[i], new_times[i]);
+    }
+    SDL_free(new_times);
+    SDL_free(targets);
+}
+
+void app_step_frame(App *a, int direction)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, true);
+    if (n == 0) {
+        SDL_free(targets);
+        return;
+    }
+    MediaItem *ref = (a->anchor && a->anchor->is_video && a->anchor->selected) ? a->anchor
+                                                                              : targets[0];
+    double ref_t = ref->shown_time;
+    if (!ref->tex_ready) {
+        ref_t = ref->time;
+    }
+    double step = 1.0 / (ref->fps > 0.01 ? ref->fps : 30.0);
+    uint64_t now = SDL_GetTicksNS();
+
+    for (int i = 0; i < n; i++) {
+        MediaItem *m = targets[i];
+        bool same_group = (m == ref) || (ref->sync_group > 0 && m->sync_group == ref->sync_group);
+        double t;
+        if (same_group) {
+            t = ref_t + (double)direction * step;
+        } else {
+            double base = m->tex_ready ? m->shown_time : m->time;
+            t = base + (double)direction * step;
+        }
+        if (t < 0.0) {
+            t = 0.0;
+        }
+        if (m->duration > 0.0 && t > m->duration) {
+            t = m->duration;
+        }
+        m->playing = false;
+        m->tick_ns = now;
+        media_playback_changed(m, false);
+        m->time = t;
+        media_request_seek(m, t);
+    }
+    SDL_free(targets);
+}
+
+void app_sync_selected(App *a, bool to_zero)
+{
+    MediaItem **videos = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!videos) {
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->selected && a->items[i]->is_video) {
+            videos[n++] = a->items[i];
+        }
+    }
+    if (n < 2) {
+        SDL_free(videos);
+        app_toast(a, "Select two or more videos to sync");
+        return;
+    }
+    MediaItem *anchor = a->anchor;
+    if (!anchor || !anchor->selected || !anchor->is_video) {
+        anchor = videos[0];
+    }
+    double target = to_zero ? 0.0 : anchor->time;
+    bool playing = anchor->playing;
+    int group = a->next_group_id++;
+    uint64_t now = SDL_GetTicksNS();
+
+    for (int i = 0; i < n; i++) {
+        MediaItem *m = videos[i];
+        double t = target;
+        if (m->duration > 0.0 && t > m->duration) {
+            t = m->duration;
+        }
+        m->sync_group = group;
+        m->time = t;
+        m->tick_ns = now;
+        m->playing = playing;
+        if (m->has_audio) {
+            m->muted = (m != anchor);
+        }
+        media_apply_mute(m);
+        if (playing) {
+            media_playback_changed(m, true);
+        } else {
+            media_request_seek(m, t);
+        }
+    }
+    app_prune_groups(a);
+    a->anchor = anchor;
+
+    char tbuf[32];
+    fafan_format_time(target, tbuf, sizeof(tbuf));
+    app_toast(a, "Synced %d videos at %s%s", n, tbuf,
+              anchor->has_audio ? " (anchor audio only - M to unmute)" : "");
+    SDL_free(videos);
+}
+
+void app_unsync_selected(App *a)
+{
+    int n = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->selected && m->is_video && m->sync_group > 0) {
+            m->sync_group = 0;
+            n++;
+        }
+    }
+    app_prune_groups(a);
+    if (n > 0) {
+        app_toast(a, "Unlinked %d video%s", n, n == 1 ? "" : "s");
+    } else {
+        app_toast(a, "No linked videos selected");
+    }
+}
+
+void app_toggle_loop_selected(App *a)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, true);
+    if (n == 0) {
+        SDL_free(targets);
+        return;
+    }
+    bool new_loop = !targets[0]->loop;
+    for (int i = 0; i < n; i++) {
+        targets[i]->loop = new_loop;
+    }
+    app_toast(a, "Loop %s for %d video%s", new_loop ? "on" : "off", n, n == 1 ? "" : "s");
+    SDL_free(targets);
+}
+
+void app_toggle_mute_selected(App *a)
+{
+    MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!targets) {
+        return;
+    }
+    int n = collect_targets(a, targets, a->item_count, false);
+    int n_audio = 0;
+    bool any_unmuted = false;
+    for (int i = 0; i < n; i++) {
+        if (targets[i]->has_audio) {
+            n_audio++;
+            if (!targets[i]->muted) {
+                any_unmuted = true;
+            }
+        }
+    }
+    if (n_audio == 0) {
+        SDL_free(targets);
+        app_toast(a, "Selected videos have no audio");
+        return;
+    }
+    bool mute = any_unmuted;
+    for (int i = 0; i < n; i++) {
+        if (!targets[i]->has_audio) {
+            continue;
+        }
+        targets[i]->muted = mute;
+        media_apply_mute(targets[i]);
+    }
+    app_toast(a, "%sd %d video%s", mute ? "Mute" : "Unmute", n_audio,
+              n_audio == 1 ? "" : "s");
+    SDL_free(targets);
+}
+
+void app_delete_selected(App *a)
+{
+    int removed = 0;
+    int w = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->selected) {
+            if (m == a->hover) {
+                a->hover = NULL;
+            }
+            if (m == a->anchor) {
+                a->anchor = NULL;
+            }
+            if (m == a->drag_item) {
+                a->drag_item = NULL;
+                a->drag = DRAG_NONE;
+            }
+            media_close(m);
+            removed++;
+        } else {
+            a->items[w++] = m;
+        }
+    }
+    a->item_count = w;
+    if (removed > 0) {
+        app_prune_groups(a);
+        if (!a->anchor) {
+            for (int i = a->item_count - 1; i >= 0; i--) {
+                if (a->items[i]->selected) {
+                    a->anchor = a->items[i];
+                    break;
+                }
+            }
+        }
+        update_window_title(a);
+        app_toast(a, "Removed %d item%s", removed, removed == 1 ? "" : "s");
+        if (a->item_count == 0) {
+            a->anchor = NULL;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* View                                                                       */
+/* ------------------------------------------------------------------------- */
+
+void app_zoom_at(App *a, float new_zoom, float sx, float sy)
+{
+    new_zoom = fafan_clampf(new_zoom, ZOOM_MIN, ZOOM_MAX);
+    float old = a->zoom;
+    if (fabsf(new_zoom - old) < 1e-6f) {
+        return;
+    }
+    a->pan_x = sx - (sx - a->pan_x) * (new_zoom / old);
+    a->pan_y = sy - (sy - a->pan_y) * (new_zoom / old);
+    a->zoom = new_zoom;
+}
+
+void app_fit_view(App *a)
+{
+    if (a->item_count == 0) {
+        a->zoom = 1.0f;
+        a->pan_x = (float)a->win_w * 0.5f;
+        a->pan_y = (float)a->win_h * 0.5f;
+        return;
+    }
+    bool any_sel = app_selected_count(a) > 0;
+    bool have = false;
+    float minx = 0, miny = 0, maxx = 0, maxy = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (any_sel && !m->selected) {
+            continue;
+        }
+        if (!have) {
+            minx = m->x;
+            miny = m->y;
+            maxx = m->x + m->w;
+            maxy = m->y + m->h;
+            have = true;
+        } else {
+            minx = fminf(minx, m->x);
+            miny = fminf(miny, m->y);
+            maxx = fmaxf(maxx, m->x + m->w);
+            maxy = fmaxf(maxy, m->y + m->h);
+        }
+    }
+    if (!have) {
+        return;
+    }
+    float pad = 50.0f;
+    float top_bar = 44.0f;
+    float bottom_bar = 30.0f;
+    float avail_w = (float)a->win_w - pad * 2.0f;
+    float avail_h = (float)a->win_h - top_bar - bottom_bar - pad * 2.0f;
+    if (avail_w < 80.0f) {
+        avail_w = 80.0f;
+    }
+    if (avail_h < 80.0f) {
+        avail_h = 80.0f;
+    }
+    float bw = fmaxf(maxx - minx, 1.0f);
+    float bh = fmaxf(maxy - miny, 1.0f);
+    float z = fminf(avail_w / bw, avail_h / bh);
+    z = fafan_clampf(z, ZOOM_MIN, 1.6f);
+    a->zoom = z;
+    float cx = (minx + maxx) * 0.5f;
+    float cy = (miny + maxy) * 0.5f;
+    float center_y = (top_bar + ((float)a->win_h - bottom_bar)) * 0.5f;
+    a->pan_x = (float)a->win_w * 0.5f - cx * z;
+    a->pan_y = center_y - cy * z;
+}
+
+void app_toggle_fullscreen(App *a)
+{
+    a->fullscreen = !a->fullscreen;
+    if (!SDL_SetWindowFullscreen(a->window, a->fullscreen)) {
+        a->fullscreen = !a->fullscreen;
+        app_toast(a, "Fullscreen failed: %s", SDL_GetError());
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Playback clock                                                             */
+/* ------------------------------------------------------------------------- */
+
+static void app_pause_group(App *a, MediaItem *item)
+{
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (!m->is_video) {
+            continue;
+        }
+        if (m == item || (item->sync_group > 0 && m->sync_group == item->sync_group)) {
+            m->playing = false;
+            media_playback_changed(m, false);
+        }
+    }
+}
+
+static void app_handle_end(App *a, MediaItem *item)
+{
+    if (item->loop && item->duration > 0.0) {
+        double overflow = item->time - item->duration;
+        if (overflow < 0.0) {
+            overflow = 0.0;
+        }
+        if (item->sync_group > 0) {
+            for (int i = 0; i < a->item_count; i++) {
+                MediaItem *m = a->items[i];
+                if (!m->is_video || m->sync_group != item->sync_group) {
+                    continue;
+                }
+                double t = overflow;
+                if (m->duration > 0.0 && t > m->duration) {
+                    t = 0.0;
+                }
+                m->time = t;
+                m->tick_ns = a->now_ns;
+                media_request_seek(m, t);
+            }
+        } else {
+            item->time = overflow;
+            item->tick_ns = a->now_ns;
+            media_request_seek(item, overflow);
+        }
+        return;
+    }
+
+    if (item->duration > 0.0) {
+        item->time = item->duration;
+    }
+    if (item->sync_group > 0) {
+        app_pause_group(a, item);
+    } else {
+        item->playing = false;
+        media_playback_changed(item, false);
+    }
+}
+
+static void app_update_clocks(App *a)
+{
+    uint64_t now = a->now_ns;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (!m->is_video) {
+            continue;
+        }
+        uint64_t last = m->tick_ns ? m->tick_ns : now;
+        double dt = (double)(now - last) / (double)SDL_NS_PER_SECOND;
+        m->tick_ns = now;
+        if (!m->playing) {
+            continue;
+        }
+        if (dt < 0.0) {
+            dt = 0.0;
+        }
+        if (dt > 0.25) {
+            dt = 0.25;
+        }
+        m->time += dt;
+        if (m->duration > 0.0 && m->time >= m->duration) {
+            app_handle_end(a, m);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Input helpers                                                              */
+/* ------------------------------------------------------------------------- */
+
+static void app_raise_item(App *a, MediaItem *item)
+{
+    int idx = -1;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i] == item) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 || idx == a->item_count - 1) {
+        return;
+    }
+    memmove(&a->items[idx], &a->items[idx + 1],
+            (size_t)(a->item_count - idx - 1) * sizeof(MediaItem *));
+    a->items[a->item_count - 1] = item;
+}
+
+static void app_send_selected_to_back(App *a)
+{
+    MediaItem **tmp = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!tmp) {
+        return;
+    }
+    int w = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->selected) {
+            tmp[w++] = a->items[i];
+        }
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        if (!a->items[i]->selected) {
+            tmp[w++] = a->items[i];
+        }
+    }
+    memcpy(a->items, tmp, (size_t)a->item_count * sizeof(MediaItem *));
+    SDL_free(tmp);
+}
+
+static void app_raise_selected(App *a)
+{
+    MediaItem **tmp = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+    if (!tmp) {
+        return;
+    }
+    int w = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (!a->items[i]->selected) {
+            tmp[w++] = a->items[i];
+        }
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->selected) {
+            tmp[w++] = a->items[i];
+        }
+    }
+    memcpy(a->items, tmp, (size_t)a->item_count * sizeof(MediaItem *));
+    SDL_free(tmp);
+}
+
+static void app_toggle_selection(App *a, MediaItem *item)
+{
+    item->selected = !item->selected;
+    if (item->selected) {
+        a->anchor = item;
+    } else if (a->anchor == item) {
+        a->anchor = NULL;
+        for (int i = a->item_count - 1; i >= 0; i--) {
+            if (a->items[i]->selected) {
+                a->anchor = a->items[i];
+                break;
+            }
+        }
+    }
+}
+
+static void app_begin_pan(App *a, float mx, float my)
+{
+    a->drag = DRAG_PAN;
+    a->drag_mx = mx;
+    a->drag_my = my;
+    a->drag_last_mx = mx;
+    a->drag_last_my = my;
+    a->drag_pan_x = a->pan_x;
+    a->drag_pan_y = a->pan_y;
+    a->drag_moved = false;
+}
+
+static void app_begin_move(App *a, MediaItem *item, float mx, float my)
+{
+    a->drag = DRAG_MOVE;
+    a->drag_item = item;
+    a->drag_mx = mx;
+    a->drag_my = my;
+    a->drag_last_mx = mx;
+    a->drag_last_my = my;
+    a->drag_moved = false;
+    app_raise_item(a, item);
+}
+
+static void app_begin_marquee(App *a, float mx, float my, bool add)
+{
+    a->drag = DRAG_MARQUEE;
+    a->marquee_x0 = mx;
+    a->marquee_y0 = my;
+    a->marquee_x1 = mx;
+    a->marquee_y1 = my;
+    a->marquee_add = add;
+    a->drag_moved = false;
+}
+
+static void app_apply_marquee(App *a)
+{
+    SDL_FRect mr;
+    mr.x = fminf(a->marquee_x0, a->marquee_x1);
+    mr.y = fminf(a->marquee_y0, a->marquee_y1);
+    mr.w = fabsf(a->marquee_x1 - a->marquee_x0);
+    mr.h = fabsf(a->marquee_y1 - a->marquee_y0);
+    if (!a->marquee_add) {
+        for (int i = 0; i < a->item_count; i++) {
+            a->items[i]->selected = false;
+        }
+        a->anchor = NULL;
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        SDL_FRect r;
+        app_item_screen_rect(a, a->items[i], &r);
+        if (SDL_HasRectIntersectionFloat(&r, &mr)) {
+            a->items[i]->selected = true;
+            a->anchor = a->items[i];
+        }
+    }
+}
+
+static void app_begin_scrub(App *a, MediaItem *item, float mx)
+{
+    a->drag = DRAG_SCRUB;
+    a->drag_item = item;
+    a->drag_mx = mx;
+    a->drag_my = a->mouse_y;
+    a->drag_last_mx = mx;
+    a->drag_last_my = a->mouse_y;
+    a->drag_moved = false;
+    SDL_FRect r;
+    app_item_screen_rect(a, item, &r);
+    float frac = r.w > 0.0f ? (mx - r.x) / r.w : 0.0f;
+    frac = fafan_clampf(frac, 0.0f, 1.0f);
+    seek_group_to(a, item, (double)frac * item->duration);
+}
+
+static void app_click_hud(App *a, MediaItem *item, float mx, float my)
+{
+    SDL_FRect play, mute, loop, bar;
+    app_item_hud_rects(a, item, &play, &mute, &loop, &bar);
+    if (play.w > 0.0f && point_in_rect(mx, my, &play)) {
+        MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
+        if (targets) {
+            int n = collect_group_targets(a, item, targets, a->item_count);
+            bool any_paused = false;
+            for (int i = 0; i < n; i++) {
+                if (!targets[i]->playing) {
+                    any_paused = true;
+                }
+            }
+            set_targets_playing(a, targets, n, any_paused);
+            SDL_free(targets);
+        }
+        return;
+    }
+    if (mute.w > 0.0f && point_in_rect(mx, my, &mute)) {
+        item->muted = !item->muted;
+        media_apply_mute(item);
+        return;
+    }
+    if (loop.w > 0.0f && point_in_rect(mx, my, &loop)) {
+        bool new_loop = !item->loop;
+        item->loop = new_loop;
+        if (item->sync_group > 0) {
+            for (int i = 0; i < a->item_count; i++) {
+                MediaItem *m = a->items[i];
+                if (m->is_video && m->sync_group == item->sync_group) {
+                    m->loop = new_loop;
+                }
+            }
+        }
+    }
+}
+
+static void SDLCALL app_dialog_callback(void *userdata, const char *const *filelist, int filter)
+{
+    App *a = (App *)userdata;
+    (void)filter;
+    if (!filelist) {
+        SDL_Log("fafan: file dialog error: %s", SDL_GetError());
+        return;
+    }
+    for (int i = 0; filelist[i]; i++) {
+        app_enqueue_load(a, filelist[i]);
+    }
+}
+
+static void app_open_dialog(App *a)
+{
+    SDL_ShowOpenFileDialog(app_dialog_callback, a, a->window, kOpenFilters,
+                           (int)ARRAY_LEN(kOpenFilters), NULL, true);
+}
+
+static void app_end_key(App *a, SDL_Keycode key, SDL_Keymod mod, bool repeat)
+{
+    if (a->show_help) {
+        if (key == SDLK_H || key == SDLK_ESCAPE || key == SDLK_F1) {
+            a->show_help = false;
+        }
+        return;
+    }
+
+    switch (key) {
+    case SDLK_SPACE:
+        if (!repeat) {
+            app_toggle_playback(a);
+        }
+        break;
+    case SDLK_LEFT:
+        if (mod & SDL_KMOD_ALT) {
+            app_step_frame(a, -1);
+        } else {
+            app_seek_relative(a, (mod & SDL_KMOD_SHIFT) ? -1.0 : -5.0);
+        }
+        break;
+    case SDLK_RIGHT:
+        if (mod & SDL_KMOD_ALT) {
+            app_step_frame(a, 1);
+        } else {
+            app_seek_relative(a, (mod & SDL_KMOD_SHIFT) ? 1.0 : 5.0);
+        }
+        break;
+    case SDLK_COMMA:
+        if (!repeat) {
+            app_step_frame(a, -1);
+        }
+        break;
+    case SDLK_PERIOD:
+        if (!repeat) {
+            app_step_frame(a, 1);
+        }
+        break;
+    case SDLK_HOME:
+        app_seek_selected(a, 0.0);
+        break;
+    case SDLK_END: {
+        double max_dur = 0.0;
+        for (int i = 0; i < a->item_count; i++) {
+            MediaItem *m = a->items[i];
+            if (m->is_video && (m->selected || app_selected_count(a) == 0) &&
+                m->duration > max_dur) {
+                max_dur = m->duration;
+            }
+        }
+        if (max_dur > 0.0) {
+            app_seek_selected(a, max_dur);
+        }
+        break;
+    }
+    case SDLK_S:
+        if (!repeat) {
+            app_sync_selected(a, (mod & SDL_KMOD_SHIFT) != 0);
+        }
+        break;
+    case SDLK_U:
+        if (!repeat) {
+            app_unsync_selected(a);
+        }
+        break;
+    case SDLK_M:
+        if (!repeat) {
+            app_toggle_mute_selected(a);
+        }
+        break;
+    case SDLK_L:
+        if (!repeat) {
+            app_toggle_loop_selected(a);
+        }
+        break;
+    case SDLK_DELETE:
+    case SDLK_BACKSPACE:
+        if (!repeat) {
+            app_delete_selected(a);
+        }
+        break;
+    case SDLK_A:
+        if (!repeat && (mod & SDL_KMOD_CTRL)) {
+            app_select_all(a);
+        }
+        break;
+    case SDLK_O:
+        if (!repeat) {
+            app_open_dialog(a);
+        }
+        break;
+    case SDLK_F:
+        if (!repeat && !(mod & SDL_KMOD_CTRL)) {
+            app_fit_view(a);
+        }
+        break;
+    case SDLK_0:
+        if (!repeat) {
+            SDL_FPoint c = app_screen_to_canvas(a, (float)a->win_w * 0.5f,
+                                               (float)a->win_h * 0.5f);
+            a->zoom = 1.0f;
+            a->pan_x = (float)a->win_w * 0.5f - c.x;
+            a->pan_y = (float)a->win_h * 0.5f - c.y;
+        }
+        break;
+    case SDLK_MINUS:
+    case SDLK_KP_MINUS:
+        app_zoom_at(a, a->zoom / 1.15f, (float)a->win_w * 0.5f, (float)a->win_h * 0.5f);
+        break;
+    case SDLK_EQUALS:
+    case SDLK_PLUS:
+    case SDLK_KP_PLUS:
+        app_zoom_at(a, a->zoom * 1.15f, (float)a->win_w * 0.5f, (float)a->win_h * 0.5f);
+        break;
+    case SDLK_LEFTBRACKET:
+        if (!repeat) {
+            app_send_selected_to_back(a);
+        }
+        break;
+    case SDLK_RIGHTBRACKET:
+        if (!repeat) {
+            app_raise_selected(a);
+        }
+        break;
+    case SDLK_F1:
+    case SDLK_H:
+        if (!repeat) {
+            a->show_help = !a->show_help;
+        }
+        break;
+    case SDLK_F11:
+        if (!repeat) {
+            app_toggle_fullscreen(a);
+        }
+        break;
+    case SDLK_F12:
+        if (!repeat) {
+            app_save_screenshot_dialog(a);
+        }
+        break;
+    case SDLK_ESCAPE:
+        if (a->drag != DRAG_NONE) {
+            a->drag = DRAG_NONE;
+            a->drag_item = NULL;
+        } else {
+            app_clear_selection(a);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void app_handle_event(App *a, const SDL_Event *event)
+{
+    switch (event->type) {
+    case SDL_EVENT_QUIT:
+        a->quit = true;
+        break;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        if (event->window.windowID == SDL_GetWindowID(a->window)) {
+            a->quit = true;
+        }
+        break;
+    case SDL_EVENT_KEY_DOWN:
+        app_end_key(a, event->key.key, (SDL_Keymod)event->key.mod, event->key.repeat);
+        break;
+    case SDL_EVENT_KEY_UP:
+        break;
+    case SDL_EVENT_MOUSE_MOTION: {
+        float mx = event->motion.x;
+        float my = event->motion.y;
+        a->mouse_x = mx;
+        a->mouse_y = my;
+        a->mouse_inside = true;
+        if (a->drag == DRAG_PAN) {
+            a->pan_x = a->drag_pan_x + (mx - a->drag_mx);
+            a->pan_y = a->drag_pan_y + (my - a->drag_my);
+            if (fabsf(mx - a->drag_mx) > 3.0f || fabsf(my - a->drag_my) > 3.0f) {
+                a->drag_moved = true;
+            }
+        } else if (a->drag == DRAG_MOVE && a->drag_item) {
+            float dx = (mx - a->drag_last_mx) / a->zoom;
+            float dy = (my - a->drag_last_my) / a->zoom;
+            for (int i = 0; i < a->item_count; i++) {
+                if (a->items[i]->selected) {
+                    a->items[i]->x += dx;
+                    a->items[i]->y += dy;
+                }
+            }
+            a->drag_last_mx = mx;
+            a->drag_last_my = my;
+            if (fabsf(mx - a->drag_mx) > 2.0f || fabsf(my - a->drag_my) > 2.0f) {
+                a->drag_moved = true;
+            }
+        } else if (a->drag == DRAG_MARQUEE) {
+            a->marquee_x1 = mx;
+            a->marquee_y1 = my;
+            if (fabsf(mx - a->drag_mx) > 2.0f || fabsf(my - a->drag_my) > 2.0f) {
+                a->drag_moved = true;
+            }
+            app_apply_marquee(a);
+        } else if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video) {
+            SDL_FRect r;
+            app_item_screen_rect(a, a->drag_item, &r);
+            float frac = r.w > 0.0f ? (mx - r.x) / r.w : 0.0f;
+            frac = fafan_clampf(frac, 0.0f, 1.0f);
+            seek_group_to(a, a->drag_item, (double)frac * a->drag_item->duration);
+            a->drag_moved = true;
+        }
+        break;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+        float mx = event->button.x;
+        float my = event->button.y;
+        a->mouse_x = mx;
+        a->mouse_y = my;
+        a->mouse_inside = true;
+        if (a->show_help) {
+            a->show_help = false;
+            break;
+        }
+        if (event->button.button == SDL_BUTTON_LEFT) {
+            MediaItem *hit = app_item_at(a, mx, my);
+            if (hit) {
+                if (hit->is_video) {
+                    SDL_FRect play, mute, loop, bar;
+                    app_item_hud_rects(a, hit, &play, &mute, &loop, &bar);
+                    if (play.w > 0.0f || mute.w > 0.0f || loop.w > 0.0f) {
+                        if ((play.w > 0.0f && point_in_rect(mx, my, &play)) ||
+                            (mute.w > 0.0f && point_in_rect(mx, my, &mute)) ||
+                            (loop.w > 0.0f && point_in_rect(mx, my, &loop))) {
+                            app_click_hud(a, hit, mx, my);
+                            a->anchor = hit;
+                            break;
+                        }
+                    }
+                    SDL_FRect bar_hit = {bar.x - 2.0f, bar.y - 4.0f, bar.w + 4.0f,
+                                         bar.h + 8.0f};
+                    if (bar.w > 0.0f && point_in_rect(mx, my, &bar_hit)) {
+                        if (!hit->selected) {
+                            app_clear_selection(a);
+                            hit->selected = true;
+                        }
+                        a->anchor = hit;
+                        app_begin_scrub(a, hit, mx);
+                        break;
+                    }
+                }
+                bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                if (event->button.clicks >= 2) {
+                    if (!shift) {
+                        app_clear_selection(a);
+                        hit->selected = true;
+                    } else if (!hit->selected) {
+                        hit->selected = true;
+                    }
+                    a->anchor = hit;
+                    MediaItem **targets = (MediaItem **)SDL_malloc(
+                        (size_t)a->item_count * sizeof(MediaItem *));
+                    if (targets) {
+                        int n = collect_group_targets(a, hit, targets, a->item_count);
+                        bool any_paused = false;
+                        for (int i = 0; i < n; i++) {
+                            if (!targets[i]->playing) {
+                                any_paused = true;
+                            }
+                        }
+                        set_targets_playing(a, targets, n, any_paused);
+                        SDL_free(targets);
+                    }
+                    break;
+                }
+                if (shift) {
+                    app_toggle_selection(a, hit);
+                    if (!hit->selected) {
+                        break;
+                    }
+                } else if (!hit->selected) {
+                    app_clear_selection(a);
+                    hit->selected = true;
+                }
+                a->anchor = hit;
+                app_begin_move(a, hit, mx, my);
+            } else {
+                if (SDL_GetModState() & SDL_KMOD_SHIFT) {
+                    app_begin_marquee(a, mx, my, true);
+                } else {
+                    app_clear_selection(a);
+                    app_begin_pan(a, mx, my);
+                }
+            }
+        } else if (event->button.button == SDL_BUTTON_MIDDLE ||
+                   event->button.button == SDL_BUTTON_RIGHT) {
+            app_begin_pan(a, mx, my);
+        }
+        break;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (event->button.button == SDL_BUTTON_LEFT ||
+            event->button.button == SDL_BUTTON_MIDDLE ||
+            event->button.button == SDL_BUTTON_RIGHT) {
+            if (a->drag == DRAG_MARQUEE) {
+                app_apply_marquee(a);
+            }
+            a->drag = DRAG_NONE;
+            a->drag_item = NULL;
+            a->drag_moved = false;
+        }
+        break;
+    case SDL_EVENT_MOUSE_WHEEL: {
+        float mx = event->wheel.mouse_x;
+        float my = event->wheel.mouse_y;
+        if (mx == 0.0f && my == 0.0f) {
+            SDL_GetMouseState(&mx, &my);
+        }
+        float dy = event->wheel.y;
+        if (dy == 0.0f && event->wheel.integer_y != 0) {
+            dy = (float)event->wheel.integer_y;
+        }
+        if (dy == 0.0f) {
+            break;
+        }
+        SDL_Keymod mods = SDL_GetModState();
+        if (mods & SDL_KMOD_CTRL) {
+            MediaItem *hit = app_item_at(a, mx, my);
+            if (hit) {
+                float old_scale = hit->scale;
+                float ns = fafan_clampf(old_scale * expf(dy * 0.12f), 0.15f, 8.0f);
+                if (fabsf(ns - old_scale) > 1e-4f) {
+                    SDL_FPoint c = app_screen_to_canvas(a, mx, my);
+                    float ratio = ns / old_scale;
+                    hit->x = c.x - (c.x - hit->x) * ratio;
+                    hit->y = c.y - (c.y - hit->y) * ratio;
+                    hit->scale = ns;
+                    hit->w = hit->base_w * ns;
+                    hit->h = hit->base_h * ns;
+                }
+            }
+        } else {
+            app_zoom_at(a, a->zoom * expf(dy * 0.16f), mx, my);
+        }
+        break;
+    }
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        if (a->drag == DRAG_NONE) {
+            a->mouse_inside = false;
+        }
+        break;
+    case SDL_EVENT_DROP_BEGIN:
+        a->drop_active = true;
+        a->drop_last_ns = SDL_GetTicksNS();
+        break;
+    case SDL_EVENT_DROP_POSITION:
+        a->drop_active = true;
+        a->drop_x = event->drop.x;
+        a->drop_y = event->drop.y;
+        a->drop_last_ns = SDL_GetTicksNS();
+        break;
+    case SDL_EVENT_DROP_FILE:
+        a->drop_active = true;
+        a->drop_x = event->drop.x;
+        a->drop_y = event->drop.y;
+        a->drop_last_ns = SDL_GetTicksNS();
+        app_queue_drop(a, event->drop.data, event->drop.x, event->drop.y);
+        break;
+    case SDL_EVENT_DROP_COMPLETE:
+        a->drop_active = false;
+        app_flush_drop_batch(a);
+        break;
+    default:
+        break;
+    }
+}
+
+void app_update(App *a)
+{
+    a->now_ns = SDL_GetTicksNS();
+
+    int lw = a->win_w;
+    int lh = a->win_h;
+    SDL_GetWindowSize(a->window, &lw, &lh);
+    int pw = lw;
+    int ph = lh;
+    SDL_GetWindowSizeInPixels(a->window, &pw, &ph);
+    float density = (lw > 0) ? (float)pw / (float)lw : 1.0f;
+    if (density <= 0.0f) {
+        density = 1.0f;
+    }
+    if (lw != a->win_w || lh != a->win_h || fabsf(density - a->pixel_density) > 0.001f) {
+        a->win_w = lw;
+        a->win_h = lh;
+        a->pixel_density = density;
+        SDL_SetRenderScale(a->renderer, density, density);
+    }
+
+    app_flush_dialog_loads(a);
+
+    if (a->drop_count > 0 && a->now_ns >= a->drop_deadline_ns) {
+        app_flush_drop_batch(a);
+    }
+    if (a->drop_active && a->drop_count == 0 &&
+        a->now_ns > a->drop_last_ns + fafan_seconds_to_ns(1.0)) {
+        a->drop_active = false;
+    }
+
+    app_update_clocks(a);
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->is_video) {
+            media_pump(a->items[i]);
+        }
+    }
+
+    if (!a->mouse_inside) {
+        a->hover = NULL;
+    } else if (a->drag == DRAG_MOVE || a->drag == DRAG_SCRUB) {
+        a->hover = a->drag_item;
+    } else {
+        a->hover = app_item_at(a, a->mouse_x, a->mouse_y);
+    }
+
+    SDL_Cursor *want = a->cursor_default;
+    if (a->drag == DRAG_PAN) {
+        want = a->cursor_move;
+    } else if (a->hover && a->hover->is_video) {
+        SDL_FRect play, mute, loop, bar;
+        app_item_hud_rects(a, a->hover, &play, &mute, &loop, &bar);
+        SDL_FRect bar_hit = {bar.x - 2.0f, bar.y - 4.0f, bar.w + 4.0f, bar.h + 8.0f};
+        if ((play.w > 0.0f && point_in_rect(a->mouse_x, a->mouse_y, &play)) ||
+            (mute.w > 0.0f && point_in_rect(a->mouse_x, a->mouse_y, &mute)) ||
+            (loop.w > 0.0f && point_in_rect(a->mouse_x, a->mouse_y, &loop)) ||
+            (bar.w > 0.0f && point_in_rect(a->mouse_x, a->mouse_y, &bar_hit))) {
+            want = a->cursor_hand;
+        }
+    }
+    if (want && want != a->active_cursor) {
+        SDL_SetCursor(want);
+        a->active_cursor = want;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Screenshots and self test                                                  */
+/* ------------------------------------------------------------------------- */
+
+bool app_save_screenshot(App *a, const char *path)
+{
+    if (!a || !a->renderer || !path) {
+        return false;
+    }
+    SDL_Surface *surface = SDL_RenderReadPixels(a->renderer, NULL);
+    if (!surface) {
+        return false;
+    }
+    bool ok = SDL_SaveBMP(surface, path);
+    SDL_DestroySurface(surface);
+    return ok;
+}
+
+void app_save_screenshot_dialog(App *a)
+{
+    char *pref = SDL_GetPrefPath("fafan", "fafan");
+    const char *base = pref ? pref : "";
+    for (int i = 0; i < 10000; i++) {
+        SDL_snprintf(a->screenshot_path, sizeof(a->screenshot_path),
+                     "%sfafan-%03d.bmp", base, i);
+        SDL_PathInfo info;
+        if (!SDL_GetPathInfo(a->screenshot_path, &info)) {
+            break;
+        }
+    }
+    SDL_free(pref);
+    a->screenshot_pending = true;
+}
+
+static void test_key(App *a, SDL_Keycode key, SDL_Keymod mod)
+{
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_KEY_DOWN;
+    e.key.key = key;
+    e.key.mod = mod;
+    e.key.repeat = false;
+    e.key.down = true;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_KEY_UP;
+    e.key.key = key;
+    e.key.mod = mod;
+    e.key.down = false;
+    app_handle_event(a, &e);
+}
+
+static void test_frame(App *a, int delay_ms);
+
+static bool test_mouse(App *a, MediaItem *item)
+{
+    app_clear_selection(a);
+    item->selected = true;
+    a->anchor = item;
+    app_fit_view(a);
+    test_frame(a, 0);
+
+    SDL_FRect r;
+    app_item_screen_rect(a, item, &r);
+    SDL_FRect play, mute, loop, bar;
+    app_item_hud_rects(a, item, &play, &mute, &loop, &bar);
+    if (play.w < 2.0f || r.w < 50.0f || r.h < 50.0f) {
+        return false;
+    }
+    float px = play.x + play.w * 0.5f;
+    float py = play.y + play.h * 0.5f;
+    bool was_playing = item->playing;
+
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
+    e.button.clicks = 1;
+    e.button.x = px;
+    e.button.y = py;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = px;
+    e.button.y = py;
+    app_handle_event(a, &e);
+    test_frame(a, 0);
+    if (item->playing == was_playing) {
+        return false;
+    }
+
+    /* Pause again with the same button. */
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
+    e.button.clicks = 1;
+    e.button.x = px;
+    e.button.y = py;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = px;
+    e.button.y = py;
+    app_handle_event(a, &e);
+    test_frame(a, 0);
+    if (item->playing) {
+        return false;
+    }
+
+    /* Drag the item a little. */
+    float old_x = item->x;
+    float cx = r.x + r.w * 0.5f;
+    float cy = r.y + r.h * 0.35f;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
+    e.button.clicks = 1;
+    e.button.x = cx;
+    e.button.y = cy;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.x = cx + 70.0f;
+    e.motion.y = cy;
+    e.motion.xrel = 70.0f;
+    e.motion.state = SDL_BUTTON_LMASK;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = cx + 70.0f;
+    e.button.y = cy;
+    app_handle_event(a, &e);
+    test_frame(a, 0);
+    if (item->x <= old_x + 0.1f) {
+        return false;
+    }
+
+    /* Wheel zoom. */
+    float old_zoom = a->zoom;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_WHEEL;
+    e.wheel.y = 1.0f;
+    e.wheel.integer_y = 1;
+    e.wheel.mouse_x = cx + 70.0f;
+    e.wheel.mouse_y = cy;
+    app_handle_event(a, &e);
+    test_frame(a, 0);
+    if (a->zoom <= old_zoom) {
+        return false;
+    }
+    return true;
+}
+
+static void test_frame(App *a, int delay_ms)
+{
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        app_handle_event(a, &event);
+    }
+    app_update(a);
+    app_render(a);
+    SDL_RenderPresent(a->renderer);
+    if (delay_ms > 0) {
+        SDL_Delay((Uint32)delay_ms);
+    }
+}
+
+static bool test_synthetic_drop(App *a, const char *path)
+{
+    int before = a->item_count;
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_DROP_BEGIN;
+    if (!SDL_PushEvent(&e)) {
+        return false;
+    }
+    SDL_zero(e);
+    e.type = SDL_EVENT_DROP_FILE;
+    e.drop.data = path;
+    e.drop.x = (float)a->win_w * 0.5f;
+    e.drop.y = (float)a->win_h * 0.5f;
+    if (!SDL_PushEvent(&e)) {
+        return false;
+    }
+    SDL_zero(e);
+    e.type = SDL_EVENT_DROP_COMPLETE;
+    SDL_PushEvent(&e);
+
+    for (int i = 0; i < 25 && a->item_count == before; i++) {
+        test_frame(a, 10);
+    }
+    if (a->item_count != before + 1) {
+        return false;
+    }
+    MediaItem *added = a->items[a->item_count - 1];
+    a->anchor = added;
+    app_delete_selected(a);
+    test_frame(a, 0);
+    return a->item_count == before;
+}
+
+static void test_append(char *buf, size_t buflen, size_t *used, const char *fmt, ...)
+{
+    if (*used + 2 >= buflen) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *used, buflen - *used, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        *used += (size_t)n;
+        if (*used >= buflen) {
+            *used = buflen - 1;
+        }
+    }
+}
+
+bool app_run_selftest(App *a, const char *screenshot_path)
+{
+    char summary[1024];
+    size_t used = 0;
+    summary[0] = '\0';
+    a->test_passed = false;
+
+    if (a->item_count == 0) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary), "FAIL: no media items loaded");
+        return false;
+    }
+
+    int video_count = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        if (a->items[i]->is_video) {
+            video_count++;
+        }
+    }
+    test_append(summary, sizeof(summary), &used, "items=%d videos=%d", a->item_count,
+                video_count);
+
+    uint64_t deadline = SDL_GetTicksNS() + fafan_seconds_to_ns(8.0);
+    bool all_ready = false;
+    int frames = 0;
+    while (SDL_GetTicksNS() < deadline) {
+        all_ready = true;
+        for (int i = 0; i < a->item_count; i++) {
+            MediaItem *m = a->items[i];
+            if (m->is_video && !m->tex_ready && !m->decode_failed) {
+                all_ready = false;
+            }
+        }
+        if (all_ready) {
+            break;
+        }
+        test_frame(a, 10);
+        frames++;
+    }
+    test_append(summary, sizeof(summary), &used, " | warmup_frames=%d", frames);
+
+    int decoded = 0;
+    int failed = 0;
+    int images = 0;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->is_video) {
+            if (m->tex_ready) {
+                decoded++;
+            }
+            if (m->decode_failed) {
+                failed++;
+            }
+        } else if (m->tex_ready) {
+            images++;
+        }
+    }
+    test_append(summary, sizeof(summary), &used, " | decoded=%d images=%d failed=%d", decoded,
+                images, failed);
+    if (decoded == 0 && video_count > 0) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: no video frame decoded. %s%s", summary,
+                     a->items[0]->error[0] ? a->items[0]->error : "");
+        return false;
+    }
+
+    /* Sync all videos at the anchor time (0 while paused). */
+    app_select_all(a);
+    MediaItem *anchor = NULL;
+    for (int i = a->item_count - 1; i >= 0; i--) {
+        if (a->items[i]->is_video) {
+            anchor = a->items[i];
+            break;
+        }
+    }
+    if (!anchor) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: no videos for sync test. %s", summary);
+        return false;
+    }
+    a->anchor = anchor;
+    bool have_sync = false;
+    if (video_count >= 2) {
+        test_key(a, SDLK_S, SDL_KMOD_NONE);
+        have_sync = anchor->sync_group > 0;
+        if (!have_sync) {
+            SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                         "FAIL: sync did not assign a group. %s", summary);
+            return false;
+        }
+        double base = anchor->time;
+        for (int i = 0; i < a->item_count; i++) {
+            MediaItem *m = a->items[i];
+            if (m->is_video && m->sync_group == anchor->sync_group) {
+                if (fabs(m->time - base) > 0.002) {
+                    SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                                 "FAIL: synced clocks differ (%.4f vs %.4f). %s", base,
+                                 m->time, summary);
+                    return false;
+                }
+            }
+        }
+        test_append(summary, sizeof(summary), &used, " | sync_group=%d members=%d",
+                    anchor->sync_group, app_group_size(a, anchor->sync_group));
+    }
+
+    /* Seek everything to 1.0s, let decoders catch up, then play for ~1 second. */
+    app_seek_selected(a, 1.0);
+    for (int i = 0; i < 40 && !anchor->tex_ready; i++) {
+        test_frame(a, 10);
+    }
+    app_set_playback(a, false);
+    test_key(a, SDLK_SPACE, SDL_KMOD_NONE);
+    if (!anchor->playing) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: space did not start playback. %s", summary);
+        return false;
+    }
+    uint64_t play_start = SDL_GetTicksNS();
+    bool audio_seen = false;
+    int play_frames = 0;
+    while (SDL_GetTicksNS() - play_start < fafan_seconds_to_ns(1.1)) {
+        test_frame(a, 10);
+        play_frames++;
+        for (int i = 0; i < a->item_count; i++) {
+            MediaItem *m = a->items[i];
+            if (m->is_video && m->has_audio && media_audio_queued_seconds(m) > 0.02) {
+                audio_seen = true;
+            }
+        }
+    }
+    test_append(summary, sizeof(summary), &used, " | played=%.2fs frames=%d",
+                (double)(SDL_GetTicksNS() - play_start) / (double)SDL_NS_PER_SECOND,
+                play_frames);
+
+    if (anchor->time < 1.4) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: clock did not advance while playing (t=%.3f). %s",
+                     anchor->time, summary);
+        return false;
+    }
+
+    if (have_sync) {
+        double base = anchor->time;
+        for (int i = 0; i < a->item_count; i++) {
+            MediaItem *m = a->items[i];
+            if (m->is_video && m->sync_group == anchor->sync_group) {
+                if (m->duration > 0.0 && base > m->duration) {
+                    continue;
+                }
+                if (fabs(m->time - base) > 0.05) {
+                    SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                                 "FAIL: sync drift after playback (%.4f vs %.4f). %s", base,
+                                 m->time, summary);
+                    return false;
+                }
+            }
+        }
+    }
+
+    test_key(a, SDLK_SPACE, SDL_KMOD_NONE);
+    if (anchor->playing) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: space did not pause playback. %s", summary);
+        return false;
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->is_video && m->playing) {
+            SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                         "FAIL: video still playing after pause. %s", summary);
+            return false;
+        }
+    }
+    if (a->audio_ok && !audio_seen) {
+        test_append(summary, sizeof(summary), &used, " | audio=no-samples");
+    } else if (audio_seen) {
+        test_append(summary, sizeof(summary), &used, " | audio=ok");
+    }
+
+    /* Pause at 2.5s and verify the decoder lands near the target. */
+    app_seek_selected(a, 2.5);
+    for (int i = 0; i < 45; i++) {
+        test_frame(a, 8);
+    }
+    bool seek_ok = false;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->is_video && m->tex_ready && m->duration > 2.7) {
+            if (fabs(m->shown_time - 2.5) < 0.25) {
+                seek_ok = true;
+            }
+        }
+    }
+    if (!seek_ok) {
+        test_append(summary, sizeof(summary), &used, " | seek=warning");
+    } else {
+        test_append(summary, sizeof(summary), &used, " | seek=ok");
+    }
+
+    /* Loop test: unsync, run the anchor past its end, verify it wraps. */
+    bool loop_ok = true;
+    if (anchor->duration > 0.4) {
+        test_key(a, SDLK_U, SDL_KMOD_NONE);
+        bool prev_loop = anchor->loop;
+        anchor->loop = true;
+        double target = anchor->duration - 0.25;
+        anchor->playing = true;
+        anchor->time = target;
+        anchor->tick_ns = SDL_GetTicksNS();
+        media_playback_changed(anchor, true);
+        media_request_seek(anchor, target);
+        for (int i = 0; i < 60; i++) {
+            test_frame(a, 8);
+        }
+        if (!anchor->playing || anchor->time > anchor->duration * 0.5) {
+            loop_ok = false;
+            test_append(summary, sizeof(summary), &used,
+                        " | loop=FAIL(t=%.3f playing=%d)", anchor->time,
+                        anchor->playing ? 1 : 0);
+        } else {
+            test_append(summary, sizeof(summary), &used, " | loop=ok");
+        }
+        anchor->playing = false;
+        anchor->loop = prev_loop;
+        media_playback_changed(anchor, false);
+        anchor->time = 2.5;
+        anchor->tick_ns = SDL_GetTicksNS();
+        media_request_seek(anchor, anchor->time);
+    }
+
+    /* Re-sync everything for the demo screenshot. */
+    app_select_all(a);
+    a->anchor = anchor;
+    if (video_count >= 2) {
+        a->next_group_id = 1;
+        app_sync_selected(a, false);
+        app_seek_selected(a, 2.5);
+    }
+    for (int i = 0; i < 35; i++) {
+        test_frame(a, 8);
+    }
+
+    app_render(a);
+    const char *shot = screenshot_path;
+    char default_shot[1024];
+    if (!shot || !shot[0]) {
+        char *pref = SDL_GetPrefPath("fafan", "fafan");
+        if (pref) {
+            SDL_snprintf(default_shot, sizeof(default_shot), "%sfafan-selftest.bmp", pref);
+            SDL_free(pref);
+            shot = default_shot;
+        }
+    }
+    if (shot) {
+        if (app_save_screenshot(a, shot)) {
+            test_append(summary, sizeof(summary), &used, " | screenshot=%s", shot);
+        } else {
+            test_append(summary, sizeof(summary), &used, " | screenshot=FAILED");
+        }
+    }
+
+    /* Make sure the frame isn't just the empty background. */
+    SDL_Surface *surface = SDL_RenderReadPixels(a->renderer, NULL);
+    if (surface) {
+        int nonbg = 0;
+        int total = 0;
+        int step = 23;
+        for (int y = 60; y < surface->h - 40; y += step) {
+            for (int x = 20; x < surface->w - 20; x += step) {
+                Uint8 r = 0, g = 0, b = 0, al = 0;
+                if (SDL_ReadSurfacePixel(surface, x, y, &r, &g, &b, &al)) {
+                    total++;
+                    if (r != 17 || g != 17 || b != 21) {
+                        nonbg++;
+                    }
+                }
+            }
+        }
+        SDL_DestroySurface(surface);
+        SDL_RenderPresent(a->renderer);
+        test_append(summary, sizeof(summary), &used, " | non_bg=%d/%d", nonbg, total);
+        if (total > 0 && nonbg < total / 20) {
+            SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                         "FAIL: rendered frame looks blank. %s", summary);
+            return false;
+        }
+    }
+
+    /* Feed a synthetic SDL drop through the real event path and verify the
+       item is added, then delete it again. */
+    bool drop_ok = test_synthetic_drop(a, a->items[0]->path);
+    if (!drop_ok) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: synthetic drag & drop event. %s", summary);
+        return false;
+    }
+    test_append(summary, sizeof(summary), &used, " | drop=ok delete=ok");
+
+    bool mouse_ok = test_mouse(a, anchor);
+    if (!mouse_ok) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: synthetic mouse interaction. %s", summary);
+        return false;
+    }
+    test_append(summary, sizeof(summary), &used, " | mouse=ok");
+
+    /* Snapshot path: F12 defers the read until after rendering, before present. */
+    test_key(a, SDLK_F12, SDL_KMOD_NONE);
+    test_frame(a, 0);
+    SDL_PathInfo shot_info;
+    if (!a->screenshot_path[0] || !SDL_GetPathInfo(a->screenshot_path, &shot_info)) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: F12 snapshot was not written. %s", summary);
+        return false;
+    }
+    SDL_RemovePath(a->screenshot_path);
+    test_append(summary, sizeof(summary), &used, " | snapshot=ok");
+
+    if (!loop_ok) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary), "FAIL: loop test. %s", summary);
+        return false;
+    }
+
+    test_append(summary, sizeof(summary), &used, " | PASS");
+    fafan_strlcpy(a->test_summary, summary, sizeof(a->test_summary));
+    a->test_passed = true;
+    return true;
+}

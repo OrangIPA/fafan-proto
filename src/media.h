@@ -1,0 +1,87 @@
+#ifndef FAFAN_MEDIA_H
+#define FAFAN_MEDIA_H
+
+#include <SDL3/SDL.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct MediaDecoder MediaDecoder;
+
+/*
+ * One image or video on the board.
+ *
+ * The fields above the "decoder" marker are owned by the app (main thread).
+ * The display fields in the middle are written by media.c on the main thread.
+ * MediaDecoder is the background decode thread and is private to media.c.
+ */
+typedef struct MediaItem {
+    char *path;       /* full path (UTF-8) */
+    char *name;       /* basename, ASCII-sanitized for the bitmap UI font */
+    bool is_video;
+    bool has_audio;   /* an audio stream was found and an SDL stream was attached */
+    bool muted;
+    bool loop;
+    bool selected;
+
+    /* Media metadata */
+    double duration;  /* seconds; 0 when unknown or still image */
+    double fps;
+    int src_w;
+    int src_h;
+    double aspect;    /* width / height for display, sample aspect applied */
+
+    /* Placement on the infinite canvas (canvas units) */
+    float x, y;
+    float w, h;
+    float base_w, base_h;
+    float scale;
+
+    /* Playback state, maintained by the app */
+    bool playing;
+    double time;          /* current media position in seconds */
+    uint64_t tick_ns;     /* last time this item's clock was advanced */
+    int sync_group;       /* 0 = independent, otherwise group id */
+
+    /* Display state, maintained by media.c */
+    SDL_Texture *texture;
+    int tex_w, tex_h;
+    bool tex_ready;
+    bool decode_failed;
+    char error[192];
+    double shown_time;    /* PTS of the frame currently uploaded, seconds */
+
+    SDL_Renderer *renderer; /* borrowed */
+    MediaDecoder *dec;
+} MediaItem;
+
+/*
+ * Opens a file and starts decoding. Returns NULL on failure and fills err.
+ * For still images the texture is decoded synchronously.
+ * audio_device may be 0 to disable audio.
+ */
+MediaItem *media_open(const char *path, SDL_Renderer *renderer,
+                      SDL_AudioDeviceID audio_device,
+                      char *err, int errlen);
+
+/* Stops decoding threads and frees everything (including the item). */
+void media_close(MediaItem *item);
+
+/* Requests a decoder seek. Does not change item->time. */
+void media_request_seek(MediaItem *item, double seconds);
+
+/* Call after changing item->playing. Flushes audio; on play, re-seeks to time. */
+void media_playback_changed(MediaItem *item, bool playing);
+
+/* Applies item->muted to the SDL audio stream. */
+void media_apply_mute(MediaItem *item);
+
+/* Uploads the newest decoded frame that is due for display. Main thread only. */
+void media_pump(MediaItem *item);
+
+/* Seconds of audio currently queued in SDL, for diagnostics/selftest. */
+double media_audio_queued_seconds(const MediaItem *item);
+
+/* Checks whether the renderer can display NV12 textures (cached). */
+bool media_nv12_supported(SDL_Renderer *renderer);
+
+#endif

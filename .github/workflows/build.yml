@@ -1,0 +1,80 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          dnf install -y gcc cmake ninja-build pkgconf-pkg-config SDL3-devel ffmpeg-free ffmpeg-free-devel mesa-libEGL
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Generate samples
+        run: scripts/make-samples.sh build/samples
+
+      - name: Self test (offscreen, software renderer)
+        run: |
+          SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software \
+          FAFAN_NO_NV12=1 ./build/fafan --test --screenshot build/selftest.bmp \
+            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fafan-linux-screenshot
+          path: build/selftest.bmp
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-ffmpeg
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFAFAN_CONSOLE=ON -DFFMPEG_ROOT=/ucrt64
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Generate samples
+        run: bash scripts/make-samples.sh build/samples
+
+      - name: Self test (offscreen, software renderer)
+        run: |
+          export SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software FAFAN_NO_NV12=1
+          ./build/fafan.exe --test --screenshot build/selftest.bmp \
+            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fafan-windows-screenshot
+          path: build/selftest.bmp
+          if-no-files-found: ignore
