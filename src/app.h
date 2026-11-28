@@ -16,6 +16,11 @@ typedef enum DragMode {
     DRAG_SCRUB,
 } DragMode;
 
+/* HUD geometry shared by input hit testing and drawing. */
+#define HUD_STRIP_H 39.0f
+#define HUD_BAR_H 12.0f
+#define HUD_COMPACT_BAR_H 6.0f
+
 typedef struct App {
     SDL_Window *window;
     SDL_Renderer *renderer;
@@ -63,6 +68,11 @@ typedef struct App {
     bool marquee_add;
     MediaItem *anchor;
     MediaItem *hover;
+
+    /* Scrub scheduling: preview while moving, exact when the drag settles. */
+    uint64_t scrub_last_request_ns;
+    double scrub_target;
+    bool scrub_exact_sent;
 
     /* Drag & drop overlay + debounce batch */
     bool drop_active;
@@ -136,6 +146,13 @@ int app_selected_count(const App *a);
 int app_video_count(const App *a);
 int app_group_size(const App *a, int group);
 SDL_Color app_group_color(int group);
+
+/* Frame helpers used by the transport and the scrub ruler. Frame indices are
+   zero based; frame 0 starts at t=0. Returns 0 frames when unknown. */
+int app_frame_count(const MediaItem *item);
+int app_frame_index_at(const MediaItem *item, double t);
+double app_frame_time(const MediaItem *item, int frame);
+double app_scrub_target(const MediaItem *item, float frac);
 
 bool app_item_hud_visible(const App *a, const MediaItem *item);
 void app_item_hud_rects(const App *a, const MediaItem *item,

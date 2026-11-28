@@ -24,7 +24,12 @@ to the same media time** for side-by-side comparison.
   **animated GIF/APNG** clips.
 - **Frame stepping** with `,` / `.` or `Alt+Left` / `Alt+Right`.
 - **Loop and mute** per clip, clickable in the hover HUD.
-- Per-video scrub bar with live time preview.
+- **Animation-review scrub bar**: per-frame tick marks, current/total frame
+  counter, and scrubbing that snaps to frame boundaries.
+- **Fast scrubbing**: decoded frames are cached per clip, drag-scrubbing shows
+  preview frames, and releasing (or resting on a frame) lands on the exact
+  frame. Scrubbing pauses the group so the review stays frame-accurate.
+- Per-video scrub bar with live time and frame preview.
 - BMP snapshots of the whole board with `F12`.
 - Native **Wayland** window and drag & drop via SDL3; also runs on X11.
 - Native **Windows** build (MSYS2/MinGW or MSVC + vcpkg).
@@ -121,6 +126,7 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 | Drag an item | Move the whole selection |
 | `Shift` + drag empty | Box selection (adds to selection) |
 | Double-click a video | Play / pause its sync group |
+| Drag a video's scrub bar | Scrub: pauses the group, previews while moving, exact frame on release |
 | `Space` | Play / pause selected videos (all if nothing is selected) |
 | `Left` / `Right` | Seek 5 seconds (with `Shift`: 1 second) |
 | `Alt` + `Left` / `Right`, `,` / `.` | Step one frame |
@@ -182,6 +188,8 @@ Other useful flags:
 ```
 
 For diagnostics, `FAFAN_NO_NV12=1` forces RGBA frame uploads instead of NV12.
+`FAFAN_FRAME_CACHE_MB=N` sets the decoded-frame cache budget per clip (default
+96 MB; `0` disables the cache).
 
 Generate a small local sample set with:
 
@@ -223,6 +231,19 @@ src/util.c    paths, time formatting
   converted frames (NV12 when the renderer supports it, RGBA otherwise), and
   feeds an SDL audio stream bound to the default output device. The main thread
   uploads frames that are due and never blocks on decoding.
+- **Scrub cache.** Each worker keeps an LRU cache of converted frames near the
+  playhead (96 MB per clip by default). A paused seek answers from the cache
+  when it can; otherwise drag-scrubbing decodes a short preview burst from the
+  nearest keyframe, and a forward scrub keeps decoding from where it already
+  is instead of seeking back. Releasing the bar, or resting on a frame while
+  still dragging for 120 ms, requests the exact frame. H.264/QuickTime long-GOP
+  clips therefore show preview frames immediately and become instant on repeat
+  passes; all-intra formats such as ProRes/DNxHD land on exact frames
+  throughout.
+- **Frame ruler.** The scrub bar draws frame boundaries (subsampled only when
+  they would be denser than a few pixels), highlights the current frame, and
+  shows `F current/total`; the transport label and hover tooltip use the frame
+  the texture is actually showing.
 - **Playback clocks live on the main thread.** Synced videos are advanced with
   exactly the same time delta from a shared tick, so they cannot drift relative
   to each other. A seek is a request to the worker; audio is flushed at the same
@@ -238,6 +259,9 @@ src/util.c    paths, time formatting
   are shown as `?` (paths still work).
 - CPU video decoding. A few 1080p clips are comfortable; many 4K clips at once
   will tax the CPU. Hardware decode (VAAPI/D3D11VA) is a natural next step.
+- First-pass scrubbing through long-GOP H.264/HEVC still has to decode from the
+  preceding keyframe; the decoded-frame cache makes repeat passes instant, but
+  there is no disk cache or intraframe transcode yet.
 - No board persistence, undo, or video trimming yet.
 - Audio-only files and subtitle tracks are ignored; a file must contain a video
   stream.

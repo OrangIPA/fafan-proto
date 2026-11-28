@@ -26,6 +26,7 @@ typedef struct MediaItem {
     /* Media metadata */
     double duration;  /* seconds; 0 when unknown or still image */
     double fps;
+    int64_t nb_frames; /* container frame count when known, else 0 */
     int src_w;
     int src_h;
     double aspect;    /* width / height for display, sample aspect applied */
@@ -68,6 +69,12 @@ void media_close(MediaItem *item);
 
 /* Requests a decoder seek. Does not change item->time. */
 void media_request_seek(MediaItem *item, double seconds);
+
+/* Like media_request_seek, but for live scrubbing: the decoder may answer
+   from its frame cache and may stop after a short preview decode instead of
+   walking all the way to seconds. Send media_request_seek() when the drag
+   ends to land exactly. Does not change item->time. */
+void media_request_seek_preview(MediaItem *item, double seconds);
 
 /* Call after changing item->playing. Flushes audio; on play, re-seeks to time. */
 void media_playback_changed(MediaItem *item, bool playing);

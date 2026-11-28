@@ -191,21 +191,105 @@ static void draw_chip(App *a, SDL_FRect r, const char *label, bool active,
               active ? active_color : COL_MUTED);
 }
 
+/* The time currently on screen, which can lag the transport target while a
+   seek is in flight. The frame counter should describe the pixels. */
+static double item_display_time(const MediaItem *m)
+{
+    if (m->tex_ready && m->shown_time >= 0.0) {
+        return m->shown_time;
+    }
+    return m->time;
+}
+
+static void format_frame_count(char *buf, size_t buflen, const MediaItem *m, double t)
+{
+    if (!buf || buflen == 0) {
+        return;
+    }
+    buf[0] = '\0';
+    int total = app_frame_count(m);
+    if (total <= 0) {
+        return;
+    }
+    int frame = app_frame_index_at(m, t) + 1;
+    int digits = total >= 10000 ? 5 : total >= 1000 ? 4 : total >= 100 ? 3 : 2;
+    SDL_snprintf(buf, buflen, "F %0*d/%0*d", digits, frame, digits, total);
+}
+
+/* Draws per-frame boundaries and highlights the current frame. Use every
+   boundary while it is legible; subsample only when the clip is too long for
+   the bar. Second boundaries stay brighter so long clips keep a scale. */
+static void render_frame_ruler(App *a, const MediaItem *m, SDL_FRect bar, bool tall)
+{
+    int total = app_frame_count(m);
+    if (total <= 0 || bar.w < 18.0f) {
+        return;
+    }
+    float cell = bar.w / (float)total;
+    int current = app_frame_index_at(m, item_display_time(m));
+
+    if (cell >= 1.5f) {
+        fill_rect(a->renderer,
+                  (SDL_FRect){bar.x + cell * (float)current, bar.y, fmaxf(cell, 1.0f),
+                              bar.h},
+                  with_alpha(COL_TEXT, tall ? 34 : 22));
+    }
+
+    int min_gap = tall ? 2 : 3;
+    int stride = 1;
+    if (cell < (float)min_gap) {
+        stride = (int)ceilf((float)min_gap / cell);
+    }
+    if (stride < 1) {
+        stride = 1;
+    }
+    int major = (int)lround(m->fps > 0.01 ? m->fps : 1.0);
+    if (major < 1) {
+        major = 1;
+    }
+    for (int i = stride; i < total; i += stride) {
+        float x = bar.x + cell * (float)i;
+        bool second = (i % major) == 0;
+        SDL_Color tick = second ? with_alpha(COL_TEXT, tall ? 80 : 55)
+                                : (SDL_Color){0, 0, 0, (Uint8)(tall ? 105 : 80)};
+        float tick_h = (tall && !second) ? bar.h * 0.55f : bar.h;
+        fill_rect(a->renderer, (SDL_FRect){floorf(x), bar.y, 1.0f, tick_h}, tick);
+    }
+
+    if (cell >= 1.5f) {
+        stroke_rect(a->renderer,
+                    (SDL_FRect){bar.x + cell * (float)current, bar.y, fmaxf(cell, 1.5f),
+                                bar.h},
+                    with_alpha(COL_TEXT, tall ? 185 : 110), 1.0f);
+    }
+}
+
+static void render_scrub_bar(App *a, MediaItem *m, SDL_FRect bar, bool tall)
+{
+    if (!(m->duration > 0.0) || bar.w <= 0.0f) {
+        return;
+    }
+    float progress = (float)(m->time / m->duration);
+    progress = fafan_clampf(progress, 0.0f, 1.0f);
+    fill_rect(a->renderer, bar, tall ? COL_TRACK : with_alpha(COL_TRACK, 30));
+    if (progress > 0.0f) {
+        fill_rect(a->renderer, (SDL_FRect){bar.x, bar.y, bar.w * progress, bar.h},
+                  tall ? COL_TEAL : with_alpha(COL_TEAL, 210));
+    }
+    render_frame_ruler(a, m, bar, tall);
+    stroke_rect(a->renderer, bar, with_alpha(COL_TEXT, tall ? 42 : 24), 1.0f);
+}
+
 static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible)
 {
     if (!hud_visible) {
-        if (m->duration > 0.0) {
-            float progress = (float)(m->time / m->duration);
-            progress = fafan_clampf(progress, 0.0f, 1.0f);
-            fill_rect(a->renderer, (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w, 4.0f},
-                      COL_TRACK);
-            fill_rect(a->renderer,
-                      (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w * progress, 4.0f}, COL_TEAL);
-        }
+        SDL_FRect compact;
+        app_item_hud_rects(a, m, NULL, NULL, NULL, &compact);
+        render_scrub_bar(a, m, compact, false);
         return;
     }
 
-    SDL_FRect strip = {r.x, r.y + r.h - 35.0f, r.w, 35.0f};
+    SDL_FRect strip = {r.x, r.y + r.h - HUD_STRIP_H, r.w, HUD_STRIP_H};
     fill_rect(a->renderer, strip, (SDL_Color){12, 12, 16, 205});
 
     SDL_FRect play, mute, loop, bar;
@@ -223,10 +307,30 @@ static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible
 
     char cur[32];
     char dur[32];
-    char timebuf[80];
-    fafan_format_time(m->time, cur, sizeof(cur));
+    char frames[32];
+    char timebuf[96];
+    double shown = item_display_time(m);
+    fafan_format_time(shown, cur, sizeof(cur));
+    dur[0] = '\0';
+    frames[0] = '\0';
     if (m->duration > 0.0) {
         fafan_format_time(m->duration, dur, sizeof(dur));
+    }
+    format_frame_count(frames, sizeof(frames), m, shown);
+
+    if (frames[0]) {
+        if (r.w >= 560.0f && dur[0]) {
+            SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s   %s", cur, dur, frames);
+        } else if (r.w >= 430.0f) {
+            SDL_snprintf(timebuf, sizeof(timebuf), "%s   %s", cur, frames);
+        } else if (r.w >= 280.0f) {
+            SDL_snprintf(timebuf, sizeof(timebuf), "%s", frames);
+        } else {
+            int total = app_frame_count(m);
+            int frame = app_frame_index_at(m, shown) + 1;
+            SDL_snprintf(timebuf, sizeof(timebuf), "%d/%d", frame, total);
+        }
+    } else if (m->duration > 0.0 && dur[0]) {
         if (r.w > 420.0f) {
             SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s", cur, dur);
         } else {
@@ -235,8 +339,8 @@ static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible
     } else {
         SDL_snprintf(timebuf, sizeof(timebuf), "%s", cur);
     }
-    draw_text(a->renderer, a->font_ui, timebuf, play.x + play.w + 9.0f, strip.y + 9.0f,
-              COL_TEXT);
+    draw_text(a->renderer, a->font_ui, timebuf, play.x + play.w + 9.0f,
+              strip.y + 9.0f, COL_TEXT);
 
     if (loop.w > 0.0f) {
         draw_chip(a, loop, "L", m->loop, COL_TEAL);
@@ -251,11 +355,7 @@ static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible
     }
 
     if (m->duration > 0.0) {
-        float progress = (float)(m->time / m->duration);
-        progress = fafan_clampf(progress, 0.0f, 1.0f);
-        fill_rect(a->renderer, (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w, 4.0f}, COL_TRACK);
-        fill_rect(a->renderer,
-                  (SDL_FRect){r.x, r.y + r.h - 4.0f, r.w * progress, 4.0f}, COL_TEAL);
+        render_scrub_bar(a, m, bar, true);
     }
 }
 
@@ -335,18 +435,35 @@ static void render_item(App *a, MediaItem *m)
                 a->mouse_y >= bar_hit.y && a->mouse_y <= bar_hit.y + bar_hit.h) {
                 float frac = (a->mouse_x - r.x) / fmaxf(r.w, 1.0f);
                 frac = fafan_clampf(frac, 0.0f, 1.0f);
-                double t = (double)frac * m->duration;
+                double t = app_scrub_target(m, frac);
                 char tb[32];
+                char fb[32];
+                char label[96];
                 fafan_format_time(t, tb, sizeof(tb));
-                float tw = (float)font_width(a->font_ui, tb);
+                format_frame_count(fb, sizeof(fb), m, t);
+                if (fb[0]) {
+                    SDL_snprintf(label, sizeof(label), "%s  %s", tb, fb);
+                } else {
+                    SDL_snprintf(label, sizeof(label), "%s", tb);
+                }
+                const char *tip_label = (r.w < 280.0f && fb[0]) ? fb : label;
+                float tw = (float)font_width(a->font_ui, tip_label);
                 SDL_FRect tip = {a->mouse_x - (tw + 16.0f) * 0.5f, bar.y - 30.0f,
                                  tw + 16.0f, 24.0f};
                 tip.x = fafan_clampf(tip.x, r.x, r.x + r.w - tip.w);
                 fill_rect(a->renderer, tip, (SDL_Color){12, 12, 16, 235});
                 stroke_rect(a->renderer, tip, with_alpha(COL_TEXT, 50), 1.0f);
-                draw_text(a->renderer, a->font_ui, tb, tip.x + 8.0f, tip.y + 4.0f, COL_TEXT);
-                fill_rect(a->renderer, (SDL_FRect){a->mouse_x - 1.0f, bar.y - 16.0f, 2.0f,
-                                                   16.0f},
+                draw_text(a->renderer, a->font_ui, tip_label, tip.x + 8.0f, tip.y + 4.0f,
+                          COL_TEXT);
+
+                float cursor_x = a->mouse_x;
+                int total = app_frame_count(m);
+                if (total > 0) {
+                    int frame = app_frame_index_at(m, t);
+                    cursor_x = bar.x + bar.w * ((float)frame + 0.5f) / (float)total;
+                }
+                fill_rect(a->renderer,
+                          (SDL_FRect){cursor_x - 1.0f, bar.y - 16.0f, 2.0f, bar.h + 16.0f},
                           COL_ACCENT);
             }
         }
@@ -381,6 +498,27 @@ static void render_empty_state(App *a)
                        box.y + box.h - 44.0f, COL_DIM);
 }
 
+static MediaItem *review_video(const App *a)
+{
+    if (a->hover && a->hover->is_video) {
+        return a->hover;
+    }
+    if (a->anchor && a->anchor->is_video && a->anchor->selected) {
+        return a->anchor;
+    }
+    MediaItem *only = NULL;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->is_video && m->selected) {
+            if (only) {
+                return NULL;
+            }
+            only = m;
+        }
+    }
+    return only;
+}
+
 static void render_bars(App *a)
 {
     SDL_FRect top = {0, 0, (float)a->win_w, 44.0f};
@@ -399,13 +537,22 @@ static void render_bars(App *a)
         char meta[256];
         if (m->is_video) {
             char dur[32];
+            int frames = app_frame_count(m);
             if (m->duration > 0.0) {
                 fafan_format_time(m->duration, dur, sizeof(dur));
-                SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %s%s", m->src_w, m->src_h,
-                             m->fps, dur,
-                             m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2
-                                 ? "  synced"
-                                 : "");
+                if (frames > 0) {
+                    SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %d frames  %s%s",
+                                 m->src_w, m->src_h, m->fps, frames, dur,
+                                 m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2
+                                     ? "  synced"
+                                     : "");
+                } else {
+                    SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %s%s", m->src_w,
+                                 m->src_h, m->fps, dur,
+                                 m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2
+                                     ? "  synced"
+                                     : "");
+                }
             } else {
                 SDL_snprintf(meta, sizeof(meta), "%dx%d  video", m->src_w, m->src_h);
             }
@@ -441,7 +588,7 @@ static void render_bars(App *a)
     if (a->item_count == 0) {
         hint = "Drag & drop media anywhere   |   O open   |   H help";
     } else if (app_selected_count(a) > 0) {
-        hint = "Space play / pause   |   Left/Right seek   |   S sync   |   F fit   |   H help";
+        hint = "Space play   |   , . frame step   |   S sync   |   F fit   |   H help";
     } else {
         hint = "Space play all   |   S sync videos   |   F fit   |   H help";
     }
@@ -449,6 +596,27 @@ static void render_bars(App *a)
 
     char zoombuf[64];
     SDL_snprintf(zoombuf, sizeof(zoombuf), "%d%%", (int)lroundf(a->zoom * 100.0f));
+    float zoom_w = (float)font_width(a->font_ui, zoombuf);
+
+    char framebuf[64];
+    framebuf[0] = '\0';
+    MediaItem *review = review_video(a);
+    if (review) {
+        int total = app_frame_count(review);
+        if (total > 0) {
+            int frame = app_frame_index_at(review, item_display_time(review)) + 1;
+            SDL_snprintf(framebuf, sizeof(framebuf), "frame %d / %d", frame, total);
+        }
+    }
+    if (framebuf[0]) {
+        float frame_w = (float)font_width(a->font_ui, framebuf);
+        float hint_end = 16.0f + (float)font_width(a->font_ui, hint) + 20.0f;
+        float frame_right = (float)a->win_w - 16.0f - zoom_w - 20.0f;
+        if (frame_right - frame_w > hint_end) {
+            draw_text_right(a->renderer, a->font_ui, framebuf, frame_right,
+                            (float)a->win_h - 22.0f, COL_MUTED);
+        }
+    }
     draw_text_right(a->renderer, a->font_ui, zoombuf, (float)a->win_w - 16.0f,
                     (float)a->win_h - 22.0f, COL_DIM);
 }
@@ -589,6 +757,8 @@ static void render_help(App *a)
     help_line2(a, col2, y, ",  .", "step one frame", key_off);
     y += lh;
     help_line2(a, col2, y, "home / end", "start / end", key_off);
+    y += lh;
+    help_line2(a, col2, y, "scrub bar", "frame preview", key_off);
     y += lh + 14.0f;
 
     draw_text(a->renderer, a->font_ui, "TIME SYNC", col2, y, COL_ACCENT);

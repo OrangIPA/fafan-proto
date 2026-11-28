@@ -87,6 +87,99 @@ int app_group_size(const App *a, int group)
     return n;
 }
 
+int app_frame_count(const MediaItem *item)
+{
+    if (!item || !item->is_video) {
+        return 0;
+    }
+    int64_t nb = item->nb_frames;
+    if (nb > 0 && item->duration > 0.0 && item->fps > 0.01) {
+        double estimate = item->duration * item->fps;
+        if (estimate > 0.5 &&
+            ((double)nb > estimate * 2.0 + 30.0 || (double)nb < estimate * 0.5 - 30.0)) {
+            nb = 0; /* implausible container metadata; estimate instead */
+        }
+    }
+    if (nb > 0 && nb <= 100000000) {
+        return (int)nb;
+    }
+    if (item->duration > 0.0 && item->fps > 0.01) {
+        long long n = (long long)llround(item->duration * item->fps);
+        if (n < 1) {
+            n = 1;
+        }
+        if (n > 100000000) {
+            n = 100000000;
+        }
+        return (int)n;
+    }
+    return 0;
+}
+
+int app_frame_index_at(const MediaItem *item, double t)
+{
+    int n = app_frame_count(item);
+    if (n <= 0 || !item || !(item->fps > 0.01)) {
+        return 0;
+    }
+    double frame = floor(t * item->fps + 0.01);
+    if (!(frame >= 0.0)) {
+        frame = 0.0;
+    }
+    if (frame > (double)(n - 1)) {
+        frame = (double)(n - 1);
+    }
+    return (int)frame;
+}
+
+double app_frame_time(const MediaItem *item, int frame)
+{
+    if (!item || !(item->fps > 0.01)) {
+        return 0.0;
+    }
+    int n = app_frame_count(item);
+    if (n > 0) {
+        if (frame < 0) {
+            frame = 0;
+        }
+        if (frame >= n) {
+            frame = n - 1;
+        }
+    }
+    double t = (double)frame / item->fps;
+    if (item->duration > 0.0 && t > item->duration) {
+        t = item->duration;
+    }
+    if (t < 0.0) {
+        t = 0.0;
+    }
+    return t;
+}
+
+double app_scrub_target(const MediaItem *item, float frac)
+{
+    if (!item) {
+        return 0.0;
+    }
+    frac = fafan_clampf(frac, 0.0f, 1.0f);
+    if (!(frac >= 0.0f)) {
+        frac = 0.0f;
+    }
+    int n = app_frame_count(item);
+    if (n > 0) {
+        int frame = (int)floor((double)frac * (double)n);
+        if (frame >= n) {
+            frame = n - 1;
+        }
+        if (frame < 0) {
+            frame = 0;
+        }
+        return app_frame_time(item, frame);
+    }
+    double duration = item->duration > 0.0 ? item->duration : 0.0;
+    return (double)frac * duration;
+}
+
 bool app_item_hud_visible(const App *a, const MediaItem *item)
 {
     if (!item->is_video) {
@@ -120,22 +213,24 @@ void app_item_hud_rects(const App *a, const MediaItem *item,
     }
     SDL_FRect r;
     app_item_screen_rect(a, item, &r);
+    bool hud = app_item_hud_visible(a, item);
+    float bar_h = hud ? HUD_BAR_H : HUD_COMPACT_BAR_H;
     if (bar) {
-        *bar = (SDL_FRect){r.x, r.y + r.h - 6.0f, r.w, 6.0f};
+        *bar = (SDL_FRect){r.x, r.y + r.h - bar_h, r.w, bar_h};
     }
-    if (!app_item_hud_visible(a, item)) {
+    if (!hud) {
         return;
     }
     if (play) {
-        *play = (SDL_FRect){r.x + 7.0f, r.y + r.h - 35.0f, 24.0f, 24.0f};
+        *play = (SDL_FRect){r.x + 7.0f, r.y + r.h - HUD_STRIP_H, 24.0f, 24.0f};
     }
     float right = r.x + r.w - 7.0f;
     if (loop) {
-        *loop = (SDL_FRect){right - 22.0f, r.y + r.h - 35.0f, 22.0f, 22.0f};
+        *loop = (SDL_FRect){right - 22.0f, r.y + r.h - HUD_STRIP_H, 22.0f, 22.0f};
         right -= 26.0f;
     }
     if (mute && item->has_audio) {
-        *mute = (SDL_FRect){right - 22.0f, r.y + r.h - 35.0f, 22.0f, 22.0f};
+        *mute = (SDL_FRect){right - 22.0f, r.y + r.h - HUD_STRIP_H, 22.0f, 22.0f};
     }
 }
 
@@ -778,7 +873,7 @@ void app_set_playback(App *a, bool playing)
     SDL_free(targets);
 }
 
-static void seek_group_to(App *a, MediaItem *item, double target)
+static void seek_group_to(App *a, MediaItem *item, double target, bool preview)
 {
     MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
     if (!targets) {
@@ -796,7 +891,11 @@ static void seek_group_to(App *a, MediaItem *item, double target)
         }
         m->time = t;
         m->tick_ns = a->now_ns;
-        media_request_seek(m, t);
+        if (preview) {
+            media_request_seek_preview(m, t);
+        } else {
+            media_request_seek(m, t);
+        }
     }
     SDL_free(targets);
 }
@@ -890,6 +989,18 @@ void app_step_frame(App *a, int direction)
         ref_t = ref->time;
     }
     double step = 1.0 / (ref->fps > 0.01 ? ref->fps : 30.0);
+    int ref_frames = app_frame_count(ref);
+    double group_t = ref_t + (double)direction * step;
+    if (ref_frames > 0) {
+        int frame = app_frame_index_at(ref, ref_t) + direction;
+        if (frame < 0) {
+            frame = 0;
+        }
+        if (frame >= ref_frames) {
+            frame = ref_frames - 1;
+        }
+        group_t = app_frame_time(ref, frame);
+    }
     uint64_t now = SDL_GetTicksNS();
 
     for (int i = 0; i < n; i++) {
@@ -897,10 +1008,22 @@ void app_step_frame(App *a, int direction)
         bool same_group = (m == ref) || (ref->sync_group > 0 && m->sync_group == ref->sync_group);
         double t;
         if (same_group) {
-            t = ref_t + (double)direction * step;
+            t = group_t;
         } else {
             double base = m->tex_ready ? m->shown_time : m->time;
-            t = base + (double)direction * step;
+            int frames = app_frame_count(m);
+            if (frames > 0) {
+                int frame = app_frame_index_at(m, base) + direction;
+                if (frame < 0) {
+                    frame = 0;
+                }
+                if (frame >= frames) {
+                    frame = frames - 1;
+                }
+                t = app_frame_time(m, frame);
+            } else {
+                t = base + (double)direction * step;
+            }
         }
         if (t < 0.0) {
             t = 0.0;
@@ -1389,6 +1512,23 @@ static void app_apply_marquee(App *a)
     }
 }
 
+static void app_pause_scrub_group(App *a, MediaItem *item)
+{
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (!m->is_video) {
+            continue;
+        }
+        if (m != item && !(item->sync_group > 0 && m->sync_group == item->sync_group)) {
+            continue;
+        }
+        if (m->playing) {
+            m->playing = false;
+            media_playback_changed(m, false);
+        }
+    }
+}
+
 static void app_begin_scrub(App *a, MediaItem *item, float mx)
 {
     a->drag = DRAG_SCRUB;
@@ -1398,11 +1538,16 @@ static void app_begin_scrub(App *a, MediaItem *item, float mx)
     a->drag_last_mx = mx;
     a->drag_last_my = a->mouse_y;
     a->drag_moved = false;
+    app_pause_scrub_group(a, item);
     SDL_FRect r;
     app_item_screen_rect(a, item, &r);
     float frac = r.w > 0.0f ? (mx - r.x) / r.w : 0.0f;
     frac = fafan_clampf(frac, 0.0f, 1.0f);
-    seek_group_to(a, item, (double)frac * item->duration);
+    double target = app_scrub_target(item, frac);
+    a->scrub_target = target;
+    a->scrub_last_request_ns = SDL_GetTicksNS();
+    a->scrub_exact_sent = false;
+    seek_group_to(a, item, target, true);
 }
 
 static void app_click_hud(App *a, MediaItem *item, float mx, float my)
@@ -1670,7 +1815,18 @@ void app_handle_event(App *a, const SDL_Event *event)
             app_item_screen_rect(a, a->drag_item, &r);
             float frac = r.w > 0.0f ? (mx - r.x) / r.w : 0.0f;
             frac = fafan_clampf(frac, 0.0f, 1.0f);
-            seek_group_to(a, a->drag_item, (double)frac * a->drag_item->duration);
+            double target = app_scrub_target(a->drag_item, frac);
+            double previous = a->scrub_target;
+            a->scrub_target = target;
+            uint64_t now = SDL_GetTicksNS();
+            bool moved_frames = fabs(target - previous) > 1e-9;
+            bool big_jump = fabs(target - previous) >= 0.2;
+            if (moved_frames &&
+                (big_jump || now - a->scrub_last_request_ns >= 16 * SDL_NS_PER_MS)) {
+                seek_group_to(a, a->drag_item, target, true);
+                a->scrub_last_request_ns = now;
+                a->scrub_exact_sent = false;
+            }
             a->drag_moved = true;
         }
         break;
@@ -1767,6 +1923,15 @@ void app_handle_event(App *a, const SDL_Event *event)
             event->button.button == SDL_BUTTON_RIGHT) {
             if (a->drag == DRAG_MARQUEE) {
                 app_apply_marquee(a);
+            } else if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video) {
+                SDL_FRect r;
+                app_item_screen_rect(a, a->drag_item, &r);
+                float frac = r.w > 0.0f ? (event->button.x - r.x) / r.w : 0.0f;
+                frac = fafan_clampf(frac, 0.0f, 1.0f);
+                double target = app_scrub_target(a->drag_item, frac);
+                a->scrub_target = target;
+                seek_group_to(a, a->drag_item, target, false);
+                a->scrub_exact_sent = true;
             }
             a->drag = DRAG_NONE;
             a->drag_item = NULL;
@@ -1867,6 +2032,16 @@ void app_update(App *a)
     if (a->drop_active && a->drop_count == 0 &&
         a->now_ns > a->drop_last_ns + fafan_seconds_to_ns(1.0)) {
         a->drop_active = false;
+    }
+
+    /* While the pointer rests on the scrub bar, stop showing the preview and
+       land on the exact frame under the cursor. Motion starts a new preview
+       round, so dragging stays cheap while holding still becomes exact. */
+    if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video &&
+        !a->scrub_exact_sent &&
+        a->now_ns - a->scrub_last_request_ns > fafan_seconds_to_ns(0.12)) {
+        seek_group_to(a, a->drag_item, a->scrub_target, false);
+        a->scrub_exact_sent = true;
     }
 
     app_update_clocks(a);

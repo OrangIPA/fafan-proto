@@ -11,6 +11,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FRAME_QUEUE_CAP 6
@@ -20,6 +21,26 @@
 #define AUDIO_CHANNELS 2
 #define AUDIO_MAX_QUEUED_SECONDS 1.0
 
+/* Decoded-frame cache used for scrubbing. Frames are converted at display
+   resolution and kept as AVFrame references, so a cache hit costs no decode
+   and no scaling. The byte budget is per clip; FAFAN_FRAME_CACHE_MB=0 turns
+   it off. */
+#define CACHE_MAX_FRAMES 120
+#define CACHE_DEFAULT_MB 96
+#define CACHE_MAX_MB 4096
+
+/* While dragging the scrub bar we decode at most this long per request so the
+   worker stays responsive to newer cursor positions. */
+#define PREVIEW_DECODE_MS 24
+
+/* A cached preview may be shown when it is within this many seconds of the
+   requested time. Exact seeks use a much tighter (half-frame) tolerance. */
+#define PREVIEW_CACHE_TOLERANCE 0.75
+
+/* If the requested time is just ahead of the decoder, keep decoding forward
+   instead of seeking back to a keyframe. */
+#define SEEK_CONTINUE_WINDOW 2.0
+
 struct MediaDecoder {
     SDL_Thread *thread;
     SDL_Mutex *mu;
@@ -28,6 +49,7 @@ struct MediaDecoder {
     /* Shared request state, guarded by mu. */
     uint64_t seek_gen;
     double seek_target;
+    bool seek_preview;
     double clock;
     bool playing;
     SDL_AudioStream *astream;
@@ -65,6 +87,20 @@ struct MediaDecoder {
     bool audio_ok;
     bool use_nv12;
     uint64_t handled_gen;
+
+    /* Decoded-frame cache. Worker thread only. */
+    AVFrame *cache[CACHE_MAX_FRAMES];
+    double cache_pts[CACHE_MAX_FRAMES];
+    size_t cache_size[CACHE_MAX_FRAMES];
+    uint64_t cache_stamp[CACHE_MAX_FRAMES];
+    int n_cache;
+    size_t cache_bytes;
+    size_t cache_limit_bytes;
+    uint64_t cache_clock;
+
+    /* Scrub request pacing. Worker thread only. */
+    bool seek_satisfied;
+    uint64_t preview_deadline_ns;
 };
 
 static bool g_nv12_checked = false;
@@ -151,14 +187,23 @@ static void pool_release(MediaDecoder *d, AVFrame *f)
     }
 }
 
+/* d->mu must be held. */
+static void recycle_frame_locked(MediaDecoder *d, AVFrame *f)
+{
+    if (!f) {
+        return;
+    }
+    if (d->n_pool < FRAME_QUEUE_CAP) {
+        d->pool[d->n_pool++] = f;
+    } else {
+        av_frame_free(&f);
+    }
+}
+
 static void queue_flush_locked(MediaDecoder *d)
 {
     for (int i = 0; i < d->n_ready; i++) {
-        if (d->n_pool < FRAME_QUEUE_CAP) {
-            d->pool[d->n_pool++] = d->ready[i];
-        } else {
-            av_frame_free(&d->ready[i]);
-        }
+        recycle_frame_locked(d, d->ready[i]);
         d->ready[i] = NULL;
     }
     d->n_ready = 0;
@@ -172,10 +217,159 @@ static int queue_count(MediaDecoder *d)
     return n;
 }
 
-/* Prepares an output frame for the given format/size. */
+/* ------------------------------------------------------------------------- */
+/* Decoded-frame cache                                                        */
+/* ------------------------------------------------------------------------- */
+
+static size_t frame_storage_bytes(const MediaDecoder *d)
+{
+    size_t pixels = (size_t)d->out_w * (size_t)d->out_h;
+    if (pixels == 0) {
+        return 0;
+    }
+    return d->out_fmt == AV_PIX_FMT_NV12 ? pixels + pixels / 2 : pixels * 4;
+}
+
+static void cache_clear(MediaDecoder *d)
+{
+    for (int i = 0; i < d->n_cache; i++) {
+        av_frame_free(&d->cache[i]);
+    }
+    d->n_cache = 0;
+    d->cache_bytes = 0;
+    d->cache_clock = 0;
+}
+
+static void cache_evict_lru(MediaDecoder *d)
+{
+    int lru = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < d->n_cache; i++) {
+        if (d->cache_stamp[i] < oldest) {
+            oldest = d->cache_stamp[i];
+            lru = i;
+        }
+    }
+    if (lru < 0) {
+        return;
+    }
+    d->cache_bytes -= d->cache_size[lru];
+    av_frame_free(&d->cache[lru]);
+    d->n_cache--;
+    if (lru != d->n_cache) {
+        d->cache[lru] = d->cache[d->n_cache];
+        d->cache_pts[lru] = d->cache_pts[d->n_cache];
+        d->cache_size[lru] = d->cache_size[d->n_cache];
+        d->cache_stamp[lru] = d->cache_stamp[d->n_cache];
+    }
+    d->cache[d->n_cache] = NULL;
+}
+
+static AVFrame *cache_lookup(MediaDecoder *d, double t, double tolerance,
+                             double *pts_out)
+{
+    int best = -1;
+    double best_diff = tolerance;
+    for (int i = 0; i < d->n_cache; i++) {
+        double diff = fabs(d->cache_pts[i] - t);
+        if (diff <= best_diff) {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    if (best < 0) {
+        return NULL;
+    }
+    d->cache_stamp[best] = ++d->cache_clock;
+    if (pts_out) {
+        *pts_out = d->cache_pts[best];
+    }
+    return d->cache[best];
+}
+
+static void cache_store(MediaDecoder *d, const AVFrame *f)
+{
+    if (d->cache_limit_bytes == 0 || !f || d->out_w <= 0 || d->out_h <= 0) {
+        return;
+    }
+    double pts = (double)f->pts / (double)AV_TIME_BASE;
+    for (int i = 0; i < d->n_cache; i++) {
+        if (fabs(d->cache_pts[i] - pts) < 1e-6) {
+            d->cache_stamp[i] = ++d->cache_clock;
+            return;
+        }
+    }
+
+    size_t bytes = frame_storage_bytes(d);
+    if (bytes == 0 || bytes > d->cache_limit_bytes) {
+        return;
+    }
+    while (d->n_cache >= CACHE_MAX_FRAMES ||
+           d->cache_bytes + bytes > d->cache_limit_bytes) {
+        if (d->n_cache == 0) {
+            return;
+        }
+        cache_evict_lru(d);
+    }
+
+    AVFrame *copy = av_frame_alloc();
+    if (!copy) {
+        return;
+    }
+    if (av_frame_ref(copy, (AVFrame *)f) < 0) {
+        av_frame_free(&copy);
+        return;
+    }
+    int i = d->n_cache++;
+    d->cache[i] = copy;
+    d->cache_pts[i] = pts;
+    d->cache_size[i] = bytes;
+    d->cache_stamp[i] = ++d->cache_clock;
+    d->cache_bytes += bytes;
+}
+
+/* Clears the ready queue and makes the closest cached frame available to
+   media_pump(). Returns false when nothing is cached near the target. */
+static bool enqueue_cached(MediaDecoder *d, double target, double tolerance,
+                           double *pts_out)
+{
+    double pts = 0.0;
+    AVFrame *cached = cache_lookup(d, target, tolerance, &pts);
+    if (!cached) {
+        return false;
+    }
+    AVFrame *ref = av_frame_alloc();
+    if (!ref) {
+        return false;
+    }
+    if (av_frame_ref(ref, cached) < 0) {
+        av_frame_free(&ref);
+        return false;
+    }
+
+    SDL_LockMutex(d->mu);
+    queue_flush_locked(d);
+    if (!d->quit && d->n_ready < FRAME_QUEUE_CAP) {
+        d->ready[d->n_ready++] = ref;
+        ref = NULL;
+    }
+    SDL_UnlockMutex(d->mu);
+    if (ref) {
+        av_frame_free(&ref);
+    }
+    if (pts_out) {
+        *pts_out = pts;
+    }
+    return true;
+}
+
+/* Prepares an output frame for the given format/size. A frame that is still
+   referenced by the scrub cache must not be written again, so only reuse a
+   buffer that is exclusively owned by the pool. */
 static bool ensure_frame_buffer(AVFrame *f, int fmt, int w, int h)
 {
-    if (f->data[0] && f->format == fmt && f->width == w && f->height == h) {
+    if (f->data[0] && f->format == fmt && f->width == w && f->height == h &&
+        av_frame_is_writable(f)) {
         return true;
     }
     av_frame_unref(f);
@@ -314,6 +508,9 @@ static void handle_video_frame(MediaDecoder *d, AVFrame *frame)
               frame->height, out->data, out->linesize);
     out->pts = (int64_t)llround(pts * (double)AV_TIME_BASE);
     out->duration = 1;
+
+    /* Keep a reference for scrubbing. The queue below takes another one. */
+    cache_store(d, out);
 
     SDL_LockMutex(d->mu);
     if (!d->quit && d->n_ready < FRAME_QUEUE_CAP) {
@@ -484,7 +681,7 @@ static bool setup_decoders(MediaDecoder *d)
     return true;
 }
 
-static void do_seek(MediaDecoder *d, double target)
+static void do_seek(MediaDecoder *d, double target, bool preview)
 {
     if (target < 0.0) {
         target = 0.0;
@@ -507,7 +704,12 @@ static void do_seek(MediaDecoder *d, double target)
     if (d->astream) {
         SDL_ClearAudioStream(d->astream);
     }
-    d->drop_until = target - 0.5 / (d->fps > 0.0 ? d->fps : 30.0);
+    double half_frame = 0.5 / (d->fps > 0.0 ? d->fps : 30.0);
+    /* A preview wants the frames along the way to the target: they are the
+       feedback the scrub bar shows while the decoder catches up. An exact
+       seek only needs the target frame, so it can skip scaling the frames
+       before it. */
+    d->drop_until = preview ? 0.0 : target - half_frame;
     if (d->drop_until < 0.0) {
         d->drop_until = 0.0;
     }
@@ -515,6 +717,65 @@ static void do_seek(MediaDecoder *d, double target)
     d->audio_next = target;
     d->eof = false;
     d->flushing = false;
+}
+
+static void handle_seek_request(MediaDecoder *d, uint64_t gen)
+{
+    double target;
+    bool preview;
+    bool playing;
+
+    SDL_LockMutex(d->mu);
+    target = d->seek_target;
+    preview = d->seek_preview;
+    playing = d->playing;
+    SDL_UnlockMutex(d->mu);
+
+    if (!fafan_isfinite(target) || target < 0.0) {
+        target = 0.0;
+    }
+    if (playing) {
+        preview = false;
+    }
+    double half_frame = 0.5 / (d->fps > 0.0 ? d->fps : 30.0);
+    if (half_frame < 0.0005) {
+        half_frame = 0.0005;
+    }
+
+    /* A paused seek is usually a scrub: prefer the decoded cache over any
+       demuxing. Playback needs the decoder positioned at the seek point, so
+       it always does a real seek. */
+    if (!playing) {
+        double tolerance = preview ? PREVIEW_CACHE_TOLERANCE : half_frame;
+        double hit_pts = 0.0;
+        if (enqueue_cached(d, target, tolerance, &hit_pts)) {
+            d->handled_gen = gen;
+            d->seek_satisfied = true;
+            d->preview_deadline_ns = 0;
+            return;
+        }
+    }
+
+    /* Scrub forward from the current decoder position when the target is
+       close. This avoids re-decoding the same GOP for every mouse event. */
+    if (!d->eof && d->last_vpts >= 0.0 && target > d->last_vpts + 0.0005 &&
+        target - d->last_vpts <= SEEK_CONTINUE_WINDOW) {
+        d->drop_until = preview ? 0.0 : target - half_frame;
+        if (d->drop_until < 0.0) {
+            d->drop_until = 0.0;
+        }
+        d->handled_gen = gen;
+        d->seek_satisfied = false;
+        d->preview_deadline_ns =
+            preview ? SDL_GetTicksNS() + (uint64_t)PREVIEW_DECODE_MS * SDL_NS_PER_MS : 0;
+        return;
+    }
+
+    do_seek(d, target, preview);
+    d->handled_gen = gen;
+    d->seek_satisfied = false;
+    d->preview_deadline_ns =
+        preview ? SDL_GetTicksNS() + (uint64_t)PREVIEW_DECODE_MS * SDL_NS_PER_MS : 0;
 }
 
 static int decoder_thread_main(void *userdata)
@@ -546,13 +807,18 @@ static int decoder_thread_main(void *userdata)
         }
 
         if (first || gen != d->handled_gen) {
-            double target;
-            SDL_LockMutex(d->mu);
-            target = d->seek_target;
-            SDL_UnlockMutex(d->mu);
-            do_seek(d, target);
-            d->handled_gen = gen;
+            handle_seek_request(d, gen);
             first = false;
+            continue;
+        }
+
+        if (d->seek_satisfied) {
+            SDL_DelayNS(8 * SDL_NS_PER_MS);
+            continue;
+        }
+        if (d->preview_deadline_ns && SDL_GetTicksNS() >= d->preview_deadline_ns) {
+            d->preview_deadline_ns = 0;
+            d->seek_satisfied = true;
             continue;
         }
 
@@ -671,6 +937,7 @@ static bool probe_streams(MediaItem *m, AVFormatContext *fmt, int *out_vidx, int
         fps = 30.0;
     }
     m->fps = fps;
+    m->nb_frames = vst->nb_frames > 0 ? (int64_t)vst->nb_frames : 0;
     m->has_audio = aidx >= 0;
 
     const char *fmt_name = fmt->iformat && fmt->iformat->name ? fmt->iformat->name : "";
@@ -949,6 +1216,16 @@ MediaItem *media_open(const char *path, SDL_Renderer *renderer,
     d->use_nv12 = media_nv12_supported(renderer) && !SDL_getenv("FAFAN_NO_NV12");
     d->n_ready = 0;
 
+    int cache_mb = CACHE_DEFAULT_MB;
+    const char *cache_env = SDL_getenv("FAFAN_FRAME_CACHE_MB");
+    if (cache_env && cache_env[0]) {
+        int v = atoi(cache_env);
+        if (v >= 0 && v <= CACHE_MAX_MB) {
+            cache_mb = v;
+        }
+    }
+    d->cache_limit_bytes = (size_t)cache_mb * 1024u * 1024u;
+
     for (int i = 0; i < FRAME_QUEUE_CAP; i++) {
         AVFrame *f = av_frame_alloc();
         if (!f) {
@@ -1019,113 +1296,160 @@ void media_pump(MediaItem *m)
         return;
     }
 
-    /* Discard frames that are far away from the current time. */
+    /* Pick the frame to show. While playing, only frames due near the clock
+       qualify. While paused (scrubbing), prefer the closest frame at or
+       before the target: preview frames decoded after a keyframe are still
+       useful visual feedback even before the exact frame arrives. */
     double t = m->time;
-    double lo = m->playing ? t - 0.35 : t - 1.0;
-    double hi = m->playing ? t + 1.6 : t + 1.0;
-    int best = -1;
-    double best_pts = -1e30;
+    bool playing = m->playing;
+    double lo = t - 0.35;
+    double hi = t + 1.6;
+    int chosen = -1;
+    double chosen_pts = 0.0;
 
-    for (int i = 0; i < n; i++) {
-        AVFrame *f = d->ready[i];
-        double pts = (double)f->pts / (double)AV_TIME_BASE;
-        if (pts < lo || pts > hi) {
-            if (d->n_pool < FRAME_QUEUE_CAP) {
-                d->pool[d->n_pool++] = f;
+    if (playing) {
+        double best_pts = -1e30;
+        for (int i = 0; i < n; i++) {
+            double pts = (double)d->ready[i]->pts / (double)AV_TIME_BASE;
+            if (pts < lo || pts > hi) {
+                continue;
+            }
+            if (pts <= t + 0.002 && pts > best_pts) {
+                best_pts = pts;
+                chosen = i;
+            }
+        }
+        if (chosen >= 0) {
+            chosen_pts = best_pts;
+        }
+    } else {
+        double before_pts = -1e30;
+        double nearest_d = 1e30;
+        int nearest = -1;
+        for (int i = 0; i < n; i++) {
+            double pts = (double)d->ready[i]->pts / (double)AV_TIME_BASE;
+            if (pts > t + 1.0) {
+                continue;
+            }
+            if (pts <= t + 0.002 && pts > before_pts) {
+                before_pts = pts;
+                chosen = i;
+            }
+            double diff = fabs(pts - t);
+            if (diff < nearest_d) {
+                nearest_d = diff;
+                nearest = i;
+            }
+        }
+        if (chosen >= 0) {
+            chosen_pts = before_pts;
+        } else if (nearest >= 0) {
+            chosen = nearest;
+            chosen_pts = (double)d->ready[nearest]->pts / (double)AV_TIME_BASE;
+        }
+    }
+
+    if (chosen < 0) {
+        int w = 0;
+        for (int i = 0; i < n; i++) {
+            AVFrame *f = d->ready[i];
+            if (!f) {
+                continue;
+            }
+            if (playing) {
+                double pts = (double)f->pts / (double)AV_TIME_BASE;
+                if (pts < lo || pts > hi) {
+                    recycle_frame_locked(d, f);
+                    continue;
+                }
             } else {
-                av_frame_free(&f);
+                double pts = (double)f->pts / (double)AV_TIME_BASE;
+                if (pts > t + 1.0) {
+                    recycle_frame_locked(d, f);
+                    continue;
+                }
             }
-            d->ready[i] = NULL;
-            continue;
+            d->ready[w++] = f;
         }
-        if (pts <= t + 0.002 && pts > best_pts) {
-            best_pts = pts;
-            best = i;
-        }
-    }
-
-    /* Compact the queue. */
-    int w = 0;
-    for (int i = 0; i < n; i++) {
-        if (d->ready[i]) {
-            d->ready[w++] = d->ready[i];
-        }
-    }
-    /* Recompute indices after compaction. */
-    int picked = -1;
-    double picked_pts = 0.0;
-    if (best >= 0) {
-        /* Find the same frame again (it may have moved). */
-        for (int i = 0; i < w; i++) {
-            double pts = (double)d->ready[i]->pts / (double)AV_TIME_BASE;
-            if (fabs(pts - best_pts) < 1e-9) {
-                picked = i;
-                picked_pts = pts;
-                break;
-            }
-        }
-    } else if (!m->playing && w > 0) {
-        picked = 0;
-        picked_pts = (double)d->ready[0]->pts / (double)AV_TIME_BASE;
-        for (int i = 1; i < w; i++) {
-            double pts = (double)d->ready[i]->pts / (double)AV_TIME_BASE;
-            if (pts < picked_pts) {
-                picked = i;
-                picked_pts = pts;
-            }
-        }
-    }
-    if (picked < 0) {
         d->n_ready = w;
         SDL_UnlockMutex(d->mu);
         return;
     }
 
-    AVFrame *chosen = d->ready[picked];
-    d->ready[picked] = d->ready[w - 1];
-    d->n_ready = w - 1;
+    AVFrame *chosen_frame = d->ready[chosen];
+    d->ready[chosen] = NULL;
+    int w = 0;
+    for (int i = 0; i < n; i++) {
+        AVFrame *f = d->ready[i];
+        if (!f) {
+            continue;
+        }
+        if (playing) {
+            double pts = (double)f->pts / (double)AV_TIME_BASE;
+            if (pts < lo || pts > hi) {
+                recycle_frame_locked(d, f);
+                continue;
+            }
+        } else {
+            double pts = (double)f->pts / (double)AV_TIME_BASE;
+            if (pts > t + 1.0) {
+                recycle_frame_locked(d, f);
+                continue;
+            }
+        }
+        d->ready[w++] = f;
+    }
+    d->n_ready = w;
     SDL_UnlockMutex(d->mu);
 
     bool uploaded = false;
+    if (m->texture && (m->tex_w != chosen_frame->width || m->tex_h != chosen_frame->height)) {
+        SDL_DestroyTexture(m->texture);
+        m->texture = NULL;
+    }
     if (!m->texture) {
         SDL_PixelFormat sdlfmt = (d->out_fmt == AV_PIX_FMT_NV12)
                                      ? SDL_PIXELFORMAT_NV12
                                      : SDL_PIXELFORMAT_RGBA32;
         m->texture = SDL_CreateTexture(m->renderer, sdlfmt, SDL_TEXTUREACCESS_STREAMING,
-                                       chosen->width, chosen->height);
+                                       chosen_frame->width, chosen_frame->height);
         if (!m->texture) {
             m->decode_failed = true;
             fafan_strlcpy(m->error, SDL_GetError(), sizeof(m->error));
         } else {
-            m->tex_w = chosen->width;
-            m->tex_h = chosen->height;
+            m->tex_w = chosen_frame->width;
+            m->tex_h = chosen_frame->height;
             SDL_SetTextureScaleMode(m->texture, SDL_SCALEMODE_LINEAR);
             SDL_SetTextureBlendMode(m->texture, SDL_BLENDMODE_NONE);
         }
     }
-    if (m->texture && m->tex_w == chosen->width && m->tex_h == chosen->height) {
-        if (d->out_fmt == AV_PIX_FMT_NV12) {
-            uploaded = SDL_UpdateNVTexture(m->texture, NULL,
-                                           chosen->data[0], chosen->linesize[0],
-                                           chosen->data[1], chosen->linesize[1]);
+    if (m->texture && m->tex_w == chosen_frame->width && m->tex_h == chosen_frame->height) {
+        if (!m->tex_ready || fabs(chosen_pts - m->shown_time) > 1e-9) {
+            if (d->out_fmt == AV_PIX_FMT_NV12) {
+                uploaded = SDL_UpdateNVTexture(m->texture, NULL,
+                                               chosen_frame->data[0], chosen_frame->linesize[0],
+                                               chosen_frame->data[1], chosen_frame->linesize[1]);
+            } else {
+                uploaded = SDL_UpdateTexture(m->texture, NULL, chosen_frame->data[0],
+                                             chosen_frame->linesize[0]);
+            }
+            if (!uploaded) {
+                m->decode_failed = true;
+                fafan_strlcpy(m->error, SDL_GetError(), sizeof(m->error));
+            }
         } else {
-            uploaded = SDL_UpdateTexture(m->texture, NULL, chosen->data[0],
-                                         chosen->linesize[0]);
-        }
-        if (!uploaded) {
-            m->decode_failed = true;
-            fafan_strlcpy(m->error, SDL_GetError(), sizeof(m->error));
+            uploaded = true;
         }
     }
     if (uploaded) {
         m->tex_ready = true;
-        m->shown_time = picked_pts;
+        m->shown_time = chosen_pts;
     }
 
-    pool_release(d, chosen);
+    pool_release(d, chosen_frame);
 }
 
-void media_request_seek(MediaItem *m, double seconds)
+static void request_seek(MediaItem *m, double seconds, bool preview)
 {
     if (!m || !m->dec) {
         return;
@@ -1136,13 +1460,23 @@ void media_request_seek(MediaItem *m, double seconds)
     MediaDecoder *d = m->dec;
     SDL_LockMutex(d->mu);
     d->seek_target = seconds;
+    d->seek_preview = preview;
     d->seek_gen++;
     d->clock = seconds;
-    queue_flush_locked(d);
     SDL_UnlockMutex(d->mu);
     if (d->astream) {
         SDL_ClearAudioStream(d->astream);
     }
+}
+
+void media_request_seek(MediaItem *m, double seconds)
+{
+    request_seek(m, seconds, false);
+}
+
+void media_request_seek_preview(MediaItem *m, double seconds)
+{
+    request_seek(m, seconds, true);
 }
 
 void media_playback_changed(MediaItem *m, bool playing)
@@ -1228,6 +1562,7 @@ void media_close(MediaItem *m)
         for (int i = 0; i < d->n_pool; i++) {
             av_frame_free(&d->pool[i]);
         }
+        cache_clear(d);
         if (d->fmt) {
             avformat_close_input(&d->fmt);
         }
