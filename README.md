@@ -235,6 +235,16 @@ Generate a small local sample set with:
 scripts/make-samples.sh /tmp/fafan-samples
 ```
 
+The generator does not require system fonts or fontconfig. If you want burned-in
+timecodes for visual checks, opt in (a usable font is required; the script
+automatically falls back to plain patterns if `drawtext` or the font is missing):
+
+```sh
+scripts/make-samples.sh --with-timecode /tmp/fafan-samples
+# or point at a specific font:
+FAFAN_FONT=/usr/share/fonts/.../SomeFont.ttf scripts/make-samples.sh --with-timecode /tmp/fafan-samples
+```
+
 ## Troubleshooting
 
 - **CMake cannot find SDL3/FFmpeg** – install the development packages listed
