@@ -1,5 +1,8 @@
 # fafan
 
+Basically a video version of [PureRef](https://www.pureref.com/) but crappier
+and more of a vibe coded AI slop
+
 A small, fast reference board for **images and videos** — a PureRef-style
 infinite canvas built in C with SDL3 and FFmpeg.
 
