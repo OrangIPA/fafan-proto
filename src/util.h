@@ -47,6 +47,15 @@ static inline uint64_t fafan_seconds_to_ns(double seconds)
 /* True if the path has one of the media extensions fafan knows about. */
 bool fafan_has_media_extension(const char *path);
 
+/* True if the path ends in .fafan (case-insensitive). */
+bool fafan_has_board_extension(const char *path);
+
+/* Small path helpers used by board save/load. */
+bool fafan_path_is_absolute(const char *path);
+void fafan_path_dirname(const char *path, char *buf, size_t buflen);
+void fafan_path_join(const char *dir, const char *name, char *buf, size_t buflen);
+void fafan_path_absolute(const char *path, char *buf, size_t buflen);
+
 /* Pointer to the file name inside a path (never NULL). */
 const char *fafan_basename(const char *path);
 

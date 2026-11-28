@@ -13,12 +13,23 @@
 #define HUD_MIN_H 90.0f
 #define ZOOM_MIN 0.05f
 #define ZOOM_MAX 12.0f
+#define BOARD_PATH_CAP 4096
+#define BOARD_MAX_BYTES (16u * 1024u * 1024u)
 
 static const SDL_DialogFileFilter kOpenFilters[] = {
     {"Media files",
      "mp4;mkv;webm;mov;avi;m4v;mpg;mpeg;ts;m2ts;ogv;wmv;flv;gif;apng;png;jpg;jpeg;webp;bmp;tif;tiff;avif"},
+    {"Fafan boards", "fafan"},
     {"All files", "*"},
 };
+
+static const SDL_DialogFileFilter kSaveFilters[] = {
+    {"Fafan board", "fafan"},
+    {"All files", "*"},
+};
+
+static void app_enqueue_save(App *a, const char *path);
+static void app_flush_dialog_save(App *a);
 
 static const SDL_Color kGroupColors[] = {
     {255, 122, 89, 255},  /* coral */
@@ -363,9 +374,17 @@ static SDL_EnumerationResult SDLCALL directory_callback(void *userdata,
 
 static void update_window_title(App *a)
 {
-    char title[160];
+    char title[1024];
+    const char *board = a->board_path[0] ? fafan_basename(a->board_path) : NULL;
     if (a->item_count == 0) {
-        SDL_snprintf(title, sizeof(title), "fafan");
+        if (board) {
+            SDL_snprintf(title, sizeof(title), "fafan - %s", board);
+        } else {
+            SDL_snprintf(title, sizeof(title), "fafan");
+        }
+    } else if (board) {
+        SDL_snprintf(title, sizeof(title), "fafan - %s - %d item%s", board,
+                     a->item_count, a->item_count == 1 ? "" : "s");
     } else {
         SDL_snprintf(title, sizeof(title), "fafan - %d item%s", a->item_count,
                      a->item_count == 1 ? "" : "s");
@@ -553,6 +572,12 @@ void app_add_paths(App *a, const char *const *paths, int count,
     if (!a || !paths || count <= 0) {
         return;
     }
+    for (int i = 0; i < count; i++) {
+        if (paths[i] && fafan_has_board_extension(paths[i])) {
+            app_load_board(a, paths[i]);
+            return;
+        }
+    }
     if (!a->audio_device) {
         app_open_audio(a, false);
     }
@@ -674,6 +699,21 @@ void app_enqueue_load(App *a, const char *path)
     SDL_UnlockMutex(a->load_mu);
 }
 
+static void app_enqueue_save(App *a, const char *path)
+{
+    if (!a || !path || !path[0] || !a->load_mu) {
+        return;
+    }
+    char *copy = SDL_strdup(path);
+    if (!copy) {
+        return;
+    }
+    SDL_LockMutex(a->load_mu);
+    SDL_free(a->save_path);
+    a->save_path = copy;
+    SDL_UnlockMutex(a->load_mu);
+}
+
 static void app_flush_dialog_loads(App *a)
 {
     char **paths = NULL;
@@ -692,6 +732,19 @@ static void app_flush_dialog_loads(App *a)
             SDL_free(paths[i]);
         }
         SDL_free(paths);
+    }
+}
+
+static void app_flush_dialog_save(App *a)
+{
+    char *path = NULL;
+    SDL_LockMutex(a->load_mu);
+    path = a->save_path;
+    a->save_path = NULL;
+    SDL_UnlockMutex(a->load_mu);
+    if (path) {
+        app_save_board(a, path);
+        SDL_free(path);
     }
 }
 
@@ -867,6 +920,8 @@ void app_shutdown(App *a)
         SDL_free(a->load_paths);
         a->load_paths = NULL;
         a->load_count = 0;
+        SDL_free(a->save_path);
+        a->save_path = NULL;
         SDL_UnlockMutex(a->load_mu);
         SDL_DestroyMutex(a->load_mu);
         a->load_mu = NULL;
@@ -1502,6 +1557,381 @@ void app_toggle_fullscreen(App *a)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Board files                                                                */
+/* ------------------------------------------------------------------------- */
+
+static void app_clear_board(App *a)
+{
+    for (int i = 0; i < a->item_count; i++) {
+        media_close(a->items[i]);
+    }
+    SDL_free(a->items);
+    a->items = NULL;
+    a->item_count = 0;
+    a->item_cap = 0;
+    a->anchor = NULL;
+    a->hover = NULL;
+    a->drag_item = NULL;
+    a->drag = DRAG_NONE;
+    a->drag_moved = false;
+    a->next_group_id = 1;
+    a->board_path[0] = '\0';
+    update_window_title(a);
+}
+
+static void path_relative_to_dir(const char *base_dir, const char *path, char *out,
+                                 size_t outlen)
+{
+    if (!out || outlen == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!base_dir || !base_dir[0] || !path) {
+        return;
+    }
+    size_t n = strlen(base_dir);
+    while (n > 0 && (base_dir[n - 1] == '/' || base_dir[n - 1] == '\\')) {
+        n--;
+    }
+    if (strncmp(path, base_dir, n) != 0) {
+        return;
+    }
+    const char *rest = path + n;
+    if (*rest != '\0' && *rest != '/' && *rest != '\\') {
+        return;
+    }
+    while (*rest == '/' || *rest == '\\') {
+        rest++;
+    }
+    if (*rest) {
+        fafan_strlcpy(out, rest, outlen);
+    }
+}
+
+bool app_save_board(App *a, const char *path)
+{
+    if (!a || !path || !path[0]) {
+        return false;
+    }
+    char final_path[BOARD_PATH_CAP];
+    if (fafan_has_board_extension(path)) {
+        fafan_strlcpy(final_path, path, sizeof(final_path));
+    } else {
+        SDL_snprintf(final_path, sizeof(final_path), "%s.fafan", path);
+    }
+
+    char board_abs[BOARD_PATH_CAP];
+    char board_dir[BOARD_PATH_CAP];
+    fafan_path_absolute(final_path, board_abs, sizeof(board_abs));
+    fafan_path_dirname(board_abs, board_dir, sizeof(board_dir));
+
+    char tmp_path[BOARD_PATH_CAP + 8];
+    SDL_snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
+
+    SDL_IOStream *io = SDL_IOFromFile(tmp_path, "wb");
+    if (!io) {
+        app_toast(a, "Could not save board: %s", SDL_GetError());
+        return false;
+    }
+
+    bool ok = true;
+    if (SDL_IOprintf(io, "fafan-board 1\n") == 0) {
+        ok = false;
+    }
+    if (SDL_IOprintf(io, "view %.6f %.6f %.6f\n", a->zoom, a->pan_x, a->pan_y) == 0) {
+        ok = false;
+    }
+
+    char abs[BOARD_PATH_CAP];
+    char rel[BOARD_PATH_CAP];
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        fafan_path_absolute(m->path, abs, sizeof(abs));
+        path_relative_to_dir(board_dir, abs, rel, sizeof(rel));
+        if (SDL_IOprintf(io,
+                         "item %.6f %.6f %.6f %d %d %d %d %.6f\t%s\t%s\n",
+                         (double)m->x, (double)m->y, (double)m->scale,
+                         m->loop ? 1 : 0, m->muted ? 1 : 0, m->sync_group,
+                         m == a->anchor ? 1 : 0, m->time, rel, abs) == 0) {
+            ok = false;
+        }
+    }
+    if (!SDL_CloseIO(io)) {
+        ok = false;
+    }
+    if (!ok) {
+        SDL_RemovePath(tmp_path);
+        app_toast(a, "Save failed: %s", SDL_GetError());
+        return false;
+    }
+    if (!SDL_RenamePath(tmp_path, final_path)) {
+        SDL_RemovePath(final_path);
+        if (!SDL_RenamePath(tmp_path, final_path)) {
+            SDL_RemovePath(tmp_path);
+            app_toast(a, "Save failed: %s", SDL_GetError());
+            return false;
+        }
+    }
+
+    fafan_strlcpy(a->board_path, final_path, sizeof(a->board_path));
+    update_window_title(a);
+    SDL_Log("fafan: saved board '%s' (%d items)", final_path, a->item_count);
+    app_toast(a, "Saved %s", fafan_basename(a->board_path));
+    return true;
+}
+
+void app_save_board_current(App *a)
+{
+    if (!a) {
+        return;
+    }
+    if (a->board_path[0]) {
+        app_save_board(a, a->board_path);
+    } else {
+        app_save_board_dialog(a);
+    }
+}
+
+static void SDLCALL app_save_dialog_callback(void *userdata, const char *const *filelist,
+                                             int filter)
+{
+    (void)filter;
+    App *a = (App *)userdata;
+    if (!filelist) {
+        SDL_Log("fafan: save dialog error: %s", SDL_GetError());
+        return;
+    }
+    if (filelist[0] && filelist[0][0]) {
+        app_enqueue_save(a, filelist[0]);
+    }
+}
+
+void app_save_board_dialog(App *a)
+{
+    if (!a || !a->window) {
+        return;
+    }
+    SDL_ShowSaveFileDialog(app_save_dialog_callback, a, a->window, kSaveFilters,
+                           ARRAY_LEN(kSaveFilters), NULL);
+}
+
+bool app_load_board(App *a, const char *path)
+{
+    if (!a || !path || !path[0]) {
+        return false;
+    }
+    char path_copy[BOARD_PATH_CAP];
+    fafan_strlcpy(path_copy, path, sizeof(path_copy));
+    path = path_copy;
+    size_t len = 0;
+    char *data = (char *)SDL_LoadFile(path, &len);
+    if (!data) {
+        app_toast(a, "Could not open board: %s", SDL_GetError());
+        return false;
+    }
+    if (len == 0 || len > BOARD_MAX_BYTES) {
+        SDL_free(data);
+        app_toast(a, "Invalid board file");
+        return false;
+    }
+
+    /* The first non-blank line must be the header. Do this before clearing
+       the current board so a bad file cannot wipe the board. */
+    char *scan = data;
+    while (*scan == '\r' || *scan == '\n' || *scan == ' ' || *scan == '\t') {
+        scan++;
+    }
+    int version = 0;
+    if (sscanf(scan, "fafan-board %d", &version) != 1 || version != 1) {
+        SDL_free(data);
+        app_toast(a, "Not a fafan board file");
+        return false;
+    }
+
+    app_clear_board(a);
+
+    char board_abs[BOARD_PATH_CAP];
+    char board_dir[BOARD_PATH_CAP];
+    fafan_path_absolute(path, board_abs, sizeof(board_abs));
+    fafan_path_dirname(board_abs, board_dir, sizeof(board_dir));
+
+    double view_zoom = 1.0;
+    double view_pan_x = 0.0;
+    double view_pan_y = 0.0;
+    bool have_view = false;
+    MediaItem *anchor_item = NULL;
+    int missing = 0;
+    uint64_t now = SDL_GetTicksNS();
+
+    char *cursor = data;
+    while (*cursor) {
+        char *line = cursor;
+        char *nl = strchr(cursor, '\n');
+        if (nl) {
+            *nl = '\0';
+            cursor = nl + 1;
+        } else {
+            cursor += strlen(cursor);
+        }
+        size_t line_len = strlen(line);
+        if (line_len > 0 && line[line_len - 1] == '\r') {
+            line[line_len - 1] = '\0';
+        }
+        if (!line[0] || line[0] == '#') {
+            continue;
+        }
+        if (strncmp(line, "fafan-board", 11) == 0) {
+            continue;
+        }
+        if (sscanf(line, "view %lf %lf %lf", &view_zoom, &view_pan_x,
+                   &view_pan_y) == 3) {
+            have_view = true;
+            continue;
+        }
+        if (strncmp(line, "item ", 5) != 0) {
+            continue;
+        }
+
+        double x = 0.0, y = 0.0, scale = 1.0, t = 0.0;
+        int loop = 0, muted = 0, group = 0, is_anchor = 0, used = 0;
+        int got = sscanf(line, "item %lf %lf %lf %d %d %d %d %lf%n", &x, &y,
+                         &scale, &loop, &muted, &group, &is_anchor, &t, &used);
+        if (got != 8) {
+            SDL_Log("fafan: skipping malformed board item");
+            continue;
+        }
+        if (!fafan_isfinite(x) || !fafan_isfinite(y) || !fafan_isfinite(scale) ||
+            !fafan_isfinite(t)) {
+            SDL_Log("fafan: skipping board item with invalid numbers");
+            continue;
+        }
+        const char *rest = line + used;
+        if (*rest == '\t') {
+            rest++;
+        } else {
+            while (*rest == ' ' || *rest == '\t') {
+                rest++;
+            }
+        }
+        const char *tab = strchr(rest, '\t');
+        char rel[BOARD_PATH_CAP];
+        char abs[BOARD_PATH_CAP];
+        rel[0] = '\0';
+        abs[0] = '\0';
+        if (tab) {
+            size_t rel_len = (size_t)(tab - rest);
+            if (rel_len >= sizeof(rel)) {
+                rel_len = sizeof(rel) - 1;
+            }
+            memcpy(rel, rest, rel_len);
+            rel[rel_len] = '\0';
+            fafan_strlcpy(abs, tab + 1, sizeof(abs));
+        } else {
+            fafan_strlcpy(abs, rest, sizeof(abs));
+        }
+
+        char resolved[BOARD_PATH_CAP];
+        resolved[0] = '\0';
+        SDL_PathInfo info;
+        bool found = false;
+        if (rel[0]) {
+            fafan_path_join(board_dir, rel, resolved, sizeof(resolved));
+            if (SDL_GetPathInfo(resolved, &info)) {
+                found = true;
+            }
+        }
+        if (!found && abs[0]) {
+            char abs_path[BOARD_PATH_CAP];
+            fafan_path_absolute(abs, abs_path, sizeof(abs_path));
+            if (SDL_GetPathInfo(abs_path, &info)) {
+                fafan_strlcpy(resolved, abs_path, sizeof(resolved));
+                found = true;
+            }
+        }
+        if (!found) {
+            SDL_Log("fafan: board item missing: %s", abs[0] ? abs : rel);
+            missing++;
+            continue;
+        }
+
+        char err[192] = {0};
+        MediaItem *m = media_open(resolved, a->renderer, a->audio_device, err,
+                                  (int)sizeof(err));
+        if (!m) {
+            SDL_Log("fafan: could not load board item '%s': %s", resolved,
+                    err[0] ? err : "unknown error");
+            missing++;
+            continue;
+        }
+        float sc = (float)scale;
+        if (!(sc > 0.01f) || sc > 100.0f) {
+            sc = 1.0f;
+        }
+        m->x = (float)x;
+        m->y = (float)y;
+        m->scale = sc;
+        m->w = m->base_w * sc;
+        m->h = m->base_h * sc;
+        m->loop = loop != 0;
+        m->muted = muted != 0;
+        m->sync_group = group > 0 ? group : 0;
+        if (m->sync_group >= a->next_group_id) {
+            a->next_group_id = m->sync_group + 1;
+        }
+        double mt = t;
+        if (mt < 0.0) {
+            mt = 0.0;
+        }
+        if (m->duration > 0.0 && mt > m->duration) {
+            mt = m->duration;
+        }
+        m->time = mt;
+        m->tick_ns = now;
+        int before = a->item_count;
+        app_append_item(a, m);
+        if (a->item_count == before) {
+            missing++;
+            continue;
+        }
+        media_apply_mute(m);
+        media_request_seek(m, mt);
+        if (is_anchor) {
+            anchor_item = m;
+        }
+    }
+    SDL_free(data);
+
+    app_prune_groups(a);
+    app_clear_selection(a);
+    a->anchor = anchor_item;
+    a->hover = NULL;
+    a->drag = DRAG_NONE;
+    a->drag_item = NULL;
+
+    if (have_view && fafan_isfinite(view_zoom) && fafan_isfinite(view_pan_x) &&
+        fafan_isfinite(view_pan_y)) {
+        a->zoom = fafan_clampf((float)view_zoom, ZOOM_MIN, ZOOM_MAX);
+        a->pan_x = (float)view_pan_x;
+        a->pan_y = (float)view_pan_y;
+    } else {
+        app_fit_view(a);
+    }
+
+    fafan_strlcpy(a->board_path, path, sizeof(a->board_path));
+    update_window_title(a);
+    SDL_Log("fafan: opened board '%s' (%d items, %d missing)", path,
+            a->item_count, missing);
+    if (missing > 0) {
+        app_toast(a, "Opened %s - %d item%s, %d missing", fafan_basename(path),
+                  a->item_count, a->item_count == 1 ? "" : "s", missing);
+    } else {
+        app_toast(a, "Opened %s - %d item%s", fafan_basename(path), a->item_count,
+                  a->item_count == 1 ? "" : "s");
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Playback clock                                                             */
 /* ------------------------------------------------------------------------- */
 
@@ -1856,7 +2286,15 @@ static void app_end_key(App *a, SDL_Keycode key, SDL_Keymod mod, bool repeat)
     }
     case SDLK_S:
         if (!repeat) {
-            app_sync_selected(a, (mod & SDL_KMOD_SHIFT) != 0);
+            if (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) {
+                if (mod & SDL_KMOD_SHIFT) {
+                    app_save_board_dialog(a);
+                } else {
+                    app_save_board_current(a);
+                }
+            } else {
+                app_sync_selected(a, (mod & SDL_KMOD_SHIFT) != 0);
+            }
         }
         break;
     case SDLK_U:
@@ -2244,6 +2682,7 @@ void app_update(App *a)
     }
 
     app_flush_dialog_loads(a);
+    app_flush_dialog_save(a);
 
     if (a->drop_count > 0 && a->now_ns >= a->drop_deadline_ns) {
         app_flush_drop_batch(a);
@@ -2879,6 +3318,27 @@ bool app_run_selftest(App *a, const char *screenshot_path)
         SDL_snprintf(a->test_summary, sizeof(a->test_summary), "FAIL: loop test. %s", summary);
         return false;
     }
+
+    /* Save and reload the board through the real path-reference format. */
+    bool board_ok = false;
+    char *pref = SDL_GetPrefPath("fafan", "fafan");
+    if (pref) {
+        char board_path[1024];
+        SDL_snprintf(board_path, sizeof(board_path), "%sselftest.fafan", pref);
+        int before_items = a->item_count;
+        if (app_save_board(a, board_path) && app_load_board(a, board_path) &&
+            a->item_count == before_items) {
+            board_ok = true;
+        }
+        SDL_RemovePath(board_path);
+        SDL_free(pref);
+    }
+    if (!board_ok) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: board save/load. %s", summary);
+        return false;
+    }
+    test_append(summary, sizeof(summary), &used, " | board=ok");
 
     test_append(summary, sizeof(summary), &used, " | PASS");
     fafan_strlcpy(a->test_summary, summary, sizeof(a->test_summary));

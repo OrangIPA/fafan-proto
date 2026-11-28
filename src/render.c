@@ -737,7 +737,7 @@ static void render_help(App *a)
               (SDL_Color){0, 0, 0, 170});
 
     float pw = fminf(900.0f, (float)a->win_w - 40.0f);
-    float ph = fminf(520.0f, (float)a->win_h - 40.0f);
+    float ph = fminf(560.0f, (float)a->win_h - 40.0f);
     SDL_FRect panel = {(float)a->win_w * 0.5f - pw * 0.5f,
                        (float)a->win_h * 0.5f - ph * 0.5f, pw, ph};
     draw_panel(a->renderer, panel, (SDL_Color){22, 22, 28, 252}, COL_PANEL_BORDER);
@@ -784,7 +784,11 @@ static void render_help(App *a)
     y += lh;
     help_line2(a, col1, y, "delete", "remove selected", key_off);
     y += lh;
-    help_line2(a, col1, y, "O", "open files", key_off);
+    help_line2(a, col1, y, "ctrl + S", "save board", key_off);
+    y += lh;
+    help_line2(a, col1, y, "ctrl+shift+S", "save board as", key_off);
+    y += lh;
+    help_line2(a, col1, y, "O", "open media / board", key_off);
     y += lh;
     help_line2(a, col1, y, "F11 / F12", "fullscreen / snapshot", key_off);
     y += lh;

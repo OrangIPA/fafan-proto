@@ -96,6 +96,10 @@ typedef struct App {
     char **load_paths;
     int load_count;
     int load_cap;
+    char *save_path;
+
+    /* Board file currently open (empty when unsaved) */
+    char board_path[4096];
 
     /* UI */
     char toast[512];
@@ -188,5 +192,13 @@ void app_toggle_fullscreen(App *a);
 bool app_save_screenshot(App *a, const char *path);
 void app_save_screenshot_dialog(App *a);
 bool app_run_selftest(App *a, const char *screenshot_path);
+
+/* Board files store media by path (plus layout, sync, mute/loop and time), not
+   embedded data. Saves to path; returns false and leaves the board untouched
+   on I/O failure. */
+bool app_save_board(App *a, const char *path);
+void app_save_board_current(App *a);
+void app_save_board_dialog(App *a);
+bool app_load_board(App *a, const char *path);
 
 #endif

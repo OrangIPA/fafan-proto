@@ -28,6 +28,10 @@ to the same media time** for side-by-side comparison.
   badge at the top-right (click to mute). It stays visible when the hover HUD
   is hidden, and shows a crossed speaker instead of disappearing when there is
   no output device.
+- **Board files**: `Ctrl+S` saves a `.fafan` board that references media by
+  path (no embedded copies). Layout, zoom/pan, scale, z-order, loop/mute,
+  sync groups, current time and anchor are restored. Relative paths are used
+  when media lives beside the board.
 - **Animation-review scrub bar**: per-frame tick marks, current/total frame
   counter, and scrubbing that snaps to frame boundaries.
 - **Fast scrubbing**: decoded frames are cached per clip, drag-scrubbing shows
@@ -147,7 +151,9 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 | `0` | Zoom to 100% |
 | `[` / `]` | Send selection to back / bring to front |
 | `Ctrl` + `A` | Select all |
-| `O` | Open files |
+| `Ctrl`/`Cmd` + `S` | Save board (asks for a path the first time) |
+| `Ctrl`/`Cmd` + `Shift` + `S` | Save board as |
+| `O` | Open media or a `.fafan` board |
 | `F11` | Fullscreen |
 | `F12` | Save a BMP snapshot of the board |
 | `H` / `F1` | Toggle this help screen |
@@ -176,10 +182,29 @@ short clip reaches its end it holds its last frame while the rest of the group
 keeps playing. A looping clip loops on its own and does not rewind the whole
 group, so a short looping animatic cannot cut off a longer soundtrack.
 
+## Board files
+
+`Ctrl`/`Cmd` + `S` saves the current board as a small plain-text `.fafan` file;
+`Ctrl`/`Cmd` + `Shift` + `S` is Save As. Nothing is embedded: every item is a
+reference to the media file on disk. A board stores:
+
+- media paths (relative to the board when possible, plus the absolute path),
+- canvas position, scale and stacking order,
+- per-clip loop and mute state, sync groups, current media time and the anchor,
+- the current zoom and pan.
+
+On load, the relative path is tried first, then the absolute path. This means a
+board and its clips can be moved together as a folder and still open. Missing
+files are skipped with a toast; they are not kept as placeholders, so re-saving
+a board after files disappear drops those references.
+
+`O` opens either media files or a `.fafan` board; a board can also be dropped
+onto the window. Opening a board replaces the current one.
+
 ## Testing
 
 The binary has a self test that loads media, decodes, syncs, plays, seeks,
-steps, and writes a screenshot:
+steps, saves and reloads a board, and writes a screenshot:
 
 ```sh
 SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy ./build/fafan --test \
@@ -240,11 +265,11 @@ scripts/make-samples.sh /tmp/fafan-samples
 
 ```
 src/main.c    window, event loop, CLI
-src/app.c     canvas, selection, transport, sync groups, file loading
+src/app.c     canvas, selection, transport, sync groups, file/board I/O
 src/render.c  all drawing (items, HUD, help, drop overlay, grid)
-src/media.c   FFmpeg probe/decode, one worker thread per video, audio streams
+src/media.c   FFmpeg probe/decode, video + audio worker threads, audio streams
 src/font.c    5x7 bitmap font atlas (no SDL_ttf)
-src/util.c    paths, time formatting
+src/util.c    paths, board path helpers, time formatting
 ```
 
 - **One video decode thread per video.** The worker decodes ahead into a small
@@ -293,7 +318,12 @@ src/util.c    paths, time formatting
 - First-pass scrubbing through long-GOP H.264/HEVC still has to decode from the
   preceding keyframe; the decoded-frame cache makes repeat passes instant, but
   there is no disk cache or intraframe transcode yet.
-- No board persistence, undo, or video trimming yet.
+- No undo or video trimming yet.
+- Opening a board replaces the current board; there is no unsaved-changes
+  prompt or autosave yet.
+- Board files reference media by path. Moving media outside the board's folder
+  leaves the absolute link in place, but if the absolute path is gone too the
+  item is skipped when opening the board.
 - Audio-only files and subtitle tracks are ignored; a file must contain a video
   stream.
 - Video rotation metadata is not applied.

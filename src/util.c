@@ -31,6 +31,104 @@ bool fafan_has_media_extension(const char *path)
     return false;
 }
 
+bool fafan_has_board_extension(const char *path)
+{
+    if (!path) {
+        return false;
+    }
+    const char *dot = strrchr(path, '.');
+    return dot && SDL_strcasecmp(dot, ".fafan") == 0;
+}
+
+static bool path_sep(char c)
+{
+    return c == '/' || c == '\\';
+}
+
+bool fafan_path_is_absolute(const char *path)
+{
+    if (!path || !path[0]) {
+        return false;
+    }
+#if defined(_WIN32)
+    if (isalpha((unsigned char)path[0]) && path[1] == ':') {
+        return true;
+    }
+    if (path_sep(path[0]) && path_sep(path[1])) {
+        return true;
+    }
+#endif
+    return path_sep(path[0]);
+}
+
+void fafan_path_dirname(const char *path, char *buf, size_t buflen)
+{
+    if (!buf || buflen == 0) {
+        return;
+    }
+    if (!path || !path[0]) {
+        buf[0] = '\0';
+        return;
+    }
+    int last = -1;
+    for (int i = 0; path[i]; i++) {
+        if (path_sep(path[i])) {
+            last = i;
+        }
+    }
+    if (last < 0) {
+        fafan_strlcpy(buf, ".", buflen);
+        return;
+    }
+    size_t n = (size_t)last;
+    if (last == 0) {
+        n = 1;
+    } else if (last == 2 && isalpha((unsigned char)path[0]) && path[1] == ':') {
+        n = 3;
+    }
+    if (n >= buflen) {
+        n = buflen - 1;
+    }
+    memcpy(buf, path, n);
+    buf[n] = '\0';
+}
+
+void fafan_path_join(const char *dir, const char *name, char *buf, size_t buflen)
+{
+    if (!buf || buflen == 0) {
+        return;
+    }
+    if (!dir || !dir[0] || !name || fafan_path_is_absolute(name)) {
+        fafan_strlcpy(buf, name ? name : "", buflen);
+        return;
+    }
+    size_t n = strlen(dir);
+    bool sep = n > 0 && path_sep(dir[n - 1]);
+    SDL_snprintf(buf, buflen, "%s%s%s", dir, sep ? "" : "/", name);
+}
+
+void fafan_path_absolute(const char *path, char *buf, size_t buflen)
+{
+    if (!buf || buflen == 0) {
+        return;
+    }
+    if (!path || !path[0]) {
+        buf[0] = '\0';
+        return;
+    }
+    if (fafan_path_is_absolute(path)) {
+        fafan_strlcpy(buf, path, buflen);
+        return;
+    }
+    char *cwd = SDL_GetCurrentDirectory();
+    if (!cwd) {
+        fafan_strlcpy(buf, path, buflen);
+        return;
+    }
+    fafan_path_join(cwd, path, buf, buflen);
+    SDL_free(cwd);
+}
+
 const char *fafan_basename(const char *path)
 {
     if (!path) {
