@@ -24,6 +24,10 @@ to the same media time** for side-by-side comparison.
   **animated GIF/APNG** clips.
 - **Frame stepping** with `,` / `.` or `Alt+Left` / `Alt+Right`.
 - **Loop and mute** per clip, clickable in the hover HUD.
+- **Persistent audio badge**: every clip with an audio track gets a speaker
+  badge at the top-right (click to mute). It stays visible when the hover HUD
+  is hidden, and shows a crossed speaker instead of disappearing when there is
+  no output device.
 - **Animation-review scrub bar**: per-frame tick marks, current/total frame
   counter, and scrubbing that snaps to frame boundaries.
 - **Fast scrubbing**: decoded frames are cached per clip, drag-scrubbing shows
@@ -127,6 +131,8 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 | `Shift` + drag empty | Box selection (adds to selection) |
 | Double-click a video | Play / pause its sync group |
 | Drag a video's scrub bar | Scrub: pauses the group, previews while moving, exact frame on release |
+| Click a clip's speaker badge | Toggle mute, even when the hover HUD is hidden |
+| `T` | Play a short test tone through the current output device |
 | `Space` | Play / pause selected videos (all if nothing is selected) |
 | `Left` / `Right` | Seek 5 seconds (with `Shift`: 1 second) |
 | `Alt` + `Left` / `Right`, `,` / `.` | Step one frame |
@@ -158,13 +164,17 @@ The **anchor** is the last video you clicked. Select two or more videos and pres
 - Subsequent play/pause, seek, scrub, and frame-step commands from any member
   apply to the whole group. Clocks advance from one shared timestamp, so they do
   not drift apart.
-- Only the anchor's audio stays unmuted after syncing. Press `M` to unmute
-  other clips.
+- Only one clip's audio stays unmuted after syncing: the anchor if it has
+  audio, otherwise the first audio-capable member. Press `M` to unmute other
+  clips.
 - `Shift+S` aligns the group at 0:00 instead of the anchor's time.
 - `U` unlinks selected videos; they keep their current position and time.
 
 Videos with different frame rates are aligned by media time and display the
-nearest available frame. Different durations are clamped individually.
+nearest available frame. Different durations are clamped individually: when a
+short clip reaches its end it holds its last frame while the rest of the group
+keeps playing. A looping clip loops on its own and does not rewind the whole
+group, so a short looping animatic cannot cut off a longer soundtrack.
 
 ## Testing
 
@@ -208,9 +218,19 @@ scripts/make-samples.sh /tmp/fafan-samples
 - **Windows: missing DLL** – copy `SDL3.dll`, `avformat-*.dll`,
   `avcodec-*.dll`, `avutil-*.dll`, `swscale-*.dll`, and `swresample-*.dll` next
   to `fafan.exe` (or use vcpkg's app-local deployment).
-- **No audio** – the HUD only shows the `M` chip when an audio stream was found.
-  Audio is mixed by SDL through PipeWire/PulseAudio/ALSA on Linux and WASAPI on
-  Windows.
+- **No audio** – a speaker badge appears whenever the file contains an audio
+  track. A crossed/grey badge means the clip is muted or SDL could not open an
+  output device; click it to toggle mute, and a toast reports a missing device.
+  The load log shows `audio=1 ready=0` in that case. The app retries the default
+  device in the background and when playback starts, then binds existing
+  streams. Audio is mixed by SDL through PipeWire/PulseAudio/ALSA on Linux and
+  WASAPI on Windows. Press `T` for a test tone: if that is also silent, fafan
+  is routed to a different sink (check the device name in the help screen) or
+  the system output is muted.
+- **Audio only plays for a short part of a MOV/QuickTime clip** – older builds
+  shared the video demuxer, so files with audio stored in separate chunks only
+  fed audio during the first chunk. Audio now has its own demuxer/decoder per
+  clip; rebuild and retry.
 - **A file name shows `?` characters** – the bitmap HUD font is ASCII-only; the
   media itself loads normally.
 - **Slow playback with many videos** – decoding is CPU-based. Close unused
@@ -227,10 +247,21 @@ src/font.c    5x7 bitmap font atlas (no SDL_ttf)
 src/util.c    paths, time formatting
 ```
 
-- **One decode thread per video.** The worker decodes ahead into a small pool of
-  converted frames (NV12 when the renderer supports it, RGBA otherwise), and
-  feeds an SDL audio stream bound to the default output device. The main thread
-  uploads frames that are due and never blocks on decoding.
+- **One video decode thread per video.** The worker decodes ahead into a small
+  pool of converted frames (NV12 when the renderer supports it, RGBA otherwise).
+  The main thread uploads frames that are due and never blocks on decoding.
+- **A separate audio thread per clip with audio.** It opens its own demuxer and
+  decoder and keeps roughly a second of audio queued in SDL. This matters for
+  QuickTime/MOV files that store audio in chunks instead of interleaving it
+  with video (common for iPhone recordings): the video worker no longer
+  controls when audio packets are read. Both workers follow the same seek
+  generation, so playback, scrubbing and looping stay aligned.
+- **Audio stays attached.** An SDL audio stream exists for every clip with an
+  audio track even if no output device is available at load. A missing or late
+  device is retried when files are loaded, when playback starts, and every few
+  seconds; existing streams are bound when it appears. Binding converts to the
+  device's actual format, so 44.1 kHz or non-F32 devices work too. The mute
+  control therefore does not vanish just because the audio device did.
 - **Scrub cache.** Each worker keeps an LRU cache of converted frames near the
   playhead (96 MB per clip by default). A paused seek answers from the cache
   when it can; otherwise drag-scrubbing decodes a short preview burst from the

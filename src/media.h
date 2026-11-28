@@ -18,7 +18,8 @@ typedef struct MediaItem {
     char *path;       /* full path (UTF-8) */
     char *name;       /* basename, ASCII-sanitized for the bitmap UI font */
     bool is_video;
-    bool has_audio;   /* an audio stream was found and an SDL stream was attached */
+    bool has_audio;   /* the file contains an audio stream (UI capability) */
+    bool audio_ready; /* an SDL audio stream is bound and can actually play */
     bool muted;
     bool loop;
     bool selected;
@@ -81,6 +82,10 @@ void media_playback_changed(MediaItem *item, bool playing);
 
 /* Applies item->muted to the SDL audio stream. */
 void media_apply_mute(MediaItem *item);
+
+/* Tries to bind an item's existing (possibly unbound) audio stream to a newly
+   available playback device. Safe to call repeatedly. */
+bool media_attach_audio(MediaItem *item, SDL_AudioDeviceID audio_device);
 
 /* Uploads the newest decoded frame that is due for display. Main thread only. */
 void media_pump(MediaItem *item);

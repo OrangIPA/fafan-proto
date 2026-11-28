@@ -25,7 +25,11 @@ typedef struct App {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_AudioDeviceID audio_device;
+    bool audio_subsystem;
     bool audio_ok;
+    uint64_t audio_retry_ns;
+    SDL_AudioStream *test_tone;
+    uint64_t test_tone_until_ns;
 
     Font *font_ui;
     Font *font_big;
@@ -158,6 +162,11 @@ bool app_item_hud_visible(const App *a, const MediaItem *item);
 void app_item_hud_rects(const App *a, const MediaItem *item,
                         SDL_FRect *play, SDL_FRect *mute, SDL_FRect *loop,
                         SDL_FRect *bar);
+
+/* Persistent mute badge at the top-right of a video with audio. Unlike the
+   hover HUD it stays put, so the control cannot vanish while the pointer
+   travels to it. Returns false when the item is too small or has no audio. */
+bool app_item_audio_badge_rect(const App *a, const MediaItem *item, SDL_FRect *out);
 
 /* Actions shared by keyboard/mouse and the self test. */
 void app_select_all(App *a);

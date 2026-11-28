@@ -41,6 +41,8 @@
    instead of seeking back to a keyframe. */
 #define SEEK_CONTINUE_WINDOW 2.0
 
+typedef struct AudioWorker AudioWorker;
+
 struct MediaDecoder {
     SDL_Thread *thread;
     SDL_Mutex *mu;
@@ -53,6 +55,7 @@ struct MediaDecoder {
     double clock;
     bool playing;
     SDL_AudioStream *astream;
+    SDL_AtomicInt audio_bound;
 
     /* Shared frame pool / ready queue, guarded by mu. */
     AVFrame *ready[FRAME_QUEUE_CAP];
@@ -60,18 +63,13 @@ struct MediaDecoder {
     AVFrame *pool[FRAME_QUEUE_CAP];
     int n_pool;
 
-    /* Worker-only decode state. */
+    /* Video worker-only decode state. */
     AVFormatContext *fmt;
     AVCodecContext *vctx;
-    AVCodecContext *actx;
     int vidx;
-    int aidx;
     AVStream *vstream;
-    AVStream *astream_info;
     SwsContext *sws;
-    SwrContext *swr;
     AVFrame *vframe;
-    AVFrame *aframe;
     AVPacket *pkt;
     int out_w;
     int out_h;
@@ -79,12 +77,10 @@ struct MediaDecoder {
     double fps;
     double drop_until;
     double last_vpts;
-    double audio_next;
     bool eof;
     bool flushing;
     bool failed;
     char err[192];
-    bool audio_ok;
     bool use_nv12;
     uint64_t handled_gen;
 
@@ -101,6 +97,30 @@ struct MediaDecoder {
     /* Scrub request pacing. Worker thread only. */
     bool seek_satisfied;
     uint64_t preview_deadline_ns;
+
+    /* Separate audio demuxer/decoder. Audio files are often stored in chunks
+       rather than interleaved with video; decoding it in its own thread keeps
+       the SDL queue filled no matter how the video worker is doing. */
+    AudioWorker *audio;
+    char *path;
+};
+
+struct AudioWorker {
+    MediaDecoder *d;
+    SDL_Thread *thread;
+    AVFormatContext *fmt;
+    AVCodecContext *ctx;
+    SwrContext *swr;
+    AVFrame *frame;
+    AVPacket *pkt;
+    AVStream *stream;
+    int aidx;
+    double next_pts;
+    double drop_until;
+    bool eof;
+    bool failed;
+    bool was_bound;
+    uint64_t handled_gen;
 };
 
 static bool g_nv12_checked = false;
@@ -383,60 +403,86 @@ static bool ensure_frame_buffer(AVFrame *f, int fmt, int w, int h)
 /* Audio                                                                      */
 /* ------------------------------------------------------------------------- */
 
-static bool setup_audio(MediaDecoder *d)
+static bool aw_setup(AudioWorker *aw)
 {
-    if (d->aidx < 0) {
+    MediaDecoder *d = aw->d;
+    int ret = avformat_open_input(&aw->fmt, d->path, NULL, NULL);
+    if (ret < 0) {
+        SDL_Log("fafan: could not reopen audio in %s", d->path ? d->path : "?");
         return false;
     }
-    const AVCodec *codec = avcodec_find_decoder(d->astream_info->codecpar->codec_id);
+    if (avformat_find_stream_info(aw->fmt, NULL) < 0) {
+        SDL_Log("fafan: could not read audio stream info in %s",
+                d->path ? d->path : "?");
+        return false;
+    }
+    int aidx = av_find_best_stream(aw->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    if (aidx < 0) {
+        return false;
+    }
+    aw->aidx = aidx;
+    aw->stream = aw->fmt->streams[aidx];
+    const AVCodec *codec = avcodec_find_decoder(aw->stream->codecpar->codec_id);
     if (!codec) {
-        SDL_Log("fafan: no audio decoder for stream in %s", d->fmt->url);
+        SDL_Log("fafan: no audio decoder in %s", d->path ? d->path : "?");
         return false;
     }
-    d->actx = avcodec_alloc_context3(codec);
-    if (!d->actx) {
+    aw->ctx = avcodec_alloc_context3(codec);
+    if (!aw->ctx) {
         return false;
     }
-    if (avcodec_parameters_to_context(d->actx, d->astream_info->codecpar) < 0 ||
-        avcodec_open2(d->actx, codec, NULL) < 0) {
-        SDL_Log("fafan: could not open audio decoder in %s", d->fmt->url);
-        avcodec_free_context(&d->actx);
+    if (avcodec_parameters_to_context(aw->ctx, aw->stream->codecpar) < 0 ||
+        avcodec_open2(aw->ctx, codec, NULL) < 0) {
+        SDL_Log("fafan: could not open audio decoder in %s", d->path ? d->path : "?");
         return false;
     }
+    aw->ctx->pkt_timebase = aw->stream->time_base;
 
     AVChannelLayout in_layout;
-    if (d->actx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&in_layout, &d->actx->ch_layout);
+    if (aw->ctx->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&in_layout, &aw->ctx->ch_layout);
     } else {
         av_channel_layout_default(&in_layout, 2);
     }
     AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
 
-    int ret = swr_alloc_set_opts2(&d->swr,
-                                  &out_layout, AV_SAMPLE_FMT_FLT, AUDIO_RATE,
-                                  &in_layout, d->actx->sample_fmt, d->actx->sample_rate,
-                                  0, NULL);
+    ret = swr_alloc_set_opts2(&aw->swr, &out_layout, AV_SAMPLE_FMT_FLT, AUDIO_RATE,
+                              &in_layout, aw->ctx->sample_fmt, aw->ctx->sample_rate, 0,
+                              NULL);
     av_channel_layout_uninit(&in_layout);
-    if (ret < 0 || !d->swr || swr_init(d->swr) < 0) {
-        SDL_Log("fafan: could not set up audio resampler in %s", d->fmt->url);
-        swr_free(&d->swr);
-        avcodec_free_context(&d->actx);
+    if (ret < 0 || !aw->swr || swr_init(aw->swr) < 0) {
+        SDL_Log("fafan: could not set up audio resampler in %s",
+                d->path ? d->path : "?");
+        return false;
+    }
+    aw->frame = av_frame_alloc();
+    aw->pkt = av_packet_alloc();
+    if (!aw->frame || !aw->pkt) {
         return false;
     }
     return true;
 }
 
-static void handle_audio_frame(MediaDecoder *d, AVFrame *frame)
+static void aw_handle_frame(AudioWorker *aw, AVFrame *frame)
 {
-    if (!d->swr || !d->astream || !d->playing) {
+    MediaDecoder *d = aw->d;
+    if (!aw->swr || !d->astream || !SDL_GetAtomicInt(&d->audio_bound)) {
         return;
     }
 
-    double frame_start = pts_to_seconds(frame->pts, d->astream_info->time_base);
-    if (frame_start < 0.0) {
-        frame_start = d->audio_next;
+    SDL_LockMutex(d->mu);
+    bool playing = d->playing;
+    double clock = d->clock;
+    SDL_UnlockMutex(d->mu);
+    if (!playing) {
+        return;
     }
-    int out_cap = swr_get_out_samples(d->swr, frame->nb_samples);
+
+    double frame_start = pts_to_seconds(frame->pts, aw->stream->time_base);
+    if (frame_start < 0.0) {
+        frame_start = aw->next_pts;
+    }
+    int out_cap = swr_get_out_samples(aw->swr, frame->nb_samples);
     if (out_cap <= 0) {
         return;
     }
@@ -445,37 +491,157 @@ static void handle_audio_frame(MediaDecoder *d, AVFrame *frame)
         return;
     }
     uint8_t *out_planes[1] = {(uint8_t *)out};
-    int got = swr_convert(d->swr, out_planes, out_cap,
+    int got = swr_convert(aw->swr, out_planes, out_cap,
                           (const uint8_t **)frame->extended_data, frame->nb_samples);
     if (got > 0) {
         double frame_dur = (double)got / AUDIO_RATE;
-        /* Skip audio entirely before the current playback position. */
-        if (frame_start + frame_dur >= d->clock - 0.05) {
-            int queued = SDL_GetAudioStreamQueued(d->astream);
+        double frame_end = frame_start + frame_dur;
+        /* Drop the pre-roll after a seek, and catch up if this worker fell
+           behind the clock. Being ahead is fine; the queue absorbs it. */
+        if (frame_end >= aw->drop_until && frame_end >= clock - 0.25) {
             int bytes = got * AUDIO_CHANNELS * (int)sizeof(float);
-            if (queued < (int)(AUDIO_MAX_QUEUED_SECONDS * AUDIO_RATE * AUDIO_CHANNELS * sizeof(float))) {
-                SDL_PutAudioStreamData(d->astream, out, bytes);
-            }
+            SDL_PutAudioStreamData(d->astream, out, bytes);
         }
-        d->audio_next = frame_start + frame_dur;
+        aw->next_pts = frame_end;
     }
     av_free(out);
 }
 
-static void flush_audio_decoder(MediaDecoder *d)
+static void aw_decode_packet(AudioWorker *aw, AVPacket *pkt)
 {
-    if (!d->actx) {
+    int ret = avcodec_send_packet(aw->ctx, pkt);
+    if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
         return;
     }
-    avcodec_send_packet(d->actx, NULL);
     for (;;) {
-        int ret = avcodec_receive_frame(d->actx, d->aframe);
+        ret = avcodec_receive_frame(aw->ctx, aw->frame);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+            break;
+        }
         if (ret < 0) {
             break;
         }
-        handle_audio_frame(d, d->aframe);
-        av_frame_unref(d->aframe);
+        aw_handle_frame(aw, aw->frame);
+        av_frame_unref(aw->frame);
     }
+}
+
+static void aw_flush_decoder(AudioWorker *aw)
+{
+    if (!aw->ctx) {
+        return;
+    }
+    avcodec_send_packet(aw->ctx, NULL);
+    for (;;) {
+        int ret = avcodec_receive_frame(aw->ctx, aw->frame);
+        if (ret < 0) {
+            break;
+        }
+        aw_handle_frame(aw, aw->frame);
+        av_frame_unref(aw->frame);
+    }
+}
+
+static void aw_seek(AudioWorker *aw, double target)
+{
+    if (target < 0.0) {
+        target = 0.0;
+    }
+    int64_t ts = (int64_t)llround(target * (double)AV_TIME_BASE);
+    int ret = av_seek_frame(aw->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
+    if (ret < 0) {
+        avformat_seek_file(aw->fmt, -1, INT64_MIN, ts, INT64_MAX, 0);
+    }
+    if (aw->ctx) {
+        avcodec_flush_buffers(aw->ctx);
+    }
+    aw->next_pts = target;
+    aw->drop_until = target - 0.05;
+    aw->eof = false;
+    if (aw->d->astream) {
+        SDL_ClearAudioStream(aw->d->astream);
+    }
+}
+
+static int audio_thread_main(void *userdata)
+{
+    AudioWorker *aw = (AudioWorker *)userdata;
+    MediaDecoder *d = aw->d;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+
+    if (!aw_setup(aw)) {
+        aw->failed = true;
+        return 1;
+    }
+
+    bool first = true;
+    aw->was_bound = SDL_GetAtomicInt(&d->audio_bound) != 0;
+
+    for (;;) {
+        SDL_LockMutex(d->mu);
+        bool quit = d->quit;
+        uint64_t gen = d->seek_gen;
+        double target = d->seek_target;
+        double clock = d->clock;
+        bool playing = d->playing;
+        SDL_UnlockMutex(d->mu);
+
+        if (quit) {
+            break;
+        }
+
+        bool bound = SDL_GetAtomicInt(&d->audio_bound) != 0;
+        if (bound && !aw->was_bound) {
+            aw->was_bound = true;
+            if (playing) {
+                aw_seek(aw, clock);
+                aw->handled_gen = gen;
+            }
+        } else if (!bound) {
+            aw->was_bound = false;
+        }
+
+        if (first || gen != aw->handled_gen) {
+            if (!playing) {
+                /* Remember the new position, but do not do audio I/O while
+                   paused. Starting playback issues another seek. */
+                aw->handled_gen = gen;
+                first = false;
+                SDL_DelayNS(8 * SDL_NS_PER_MS);
+                continue;
+            }
+            aw_seek(aw, target);
+            aw->handled_gen = gen;
+            first = false;
+            continue;
+        }
+
+        if (!playing || !bound) {
+            SDL_DelayNS(8 * SDL_NS_PER_MS);
+            continue;
+        }
+        if (aw->next_pts >= clock + AUDIO_MAX_QUEUED_SECONDS) {
+            SDL_DelayNS(4 * SDL_NS_PER_MS);
+            continue;
+        }
+        if (aw->eof) {
+            SDL_DelayNS(10 * SDL_NS_PER_MS);
+            continue;
+        }
+
+        int ret = av_read_frame(aw->fmt, aw->pkt);
+        if (ret < 0) {
+            aw_flush_decoder(aw);
+            aw->eof = true;
+            continue;
+        }
+        if (aw->pkt->stream_index == aw->aidx) {
+            aw_decode_packet(aw, aw->pkt);
+        }
+        av_packet_unref(aw->pkt);
+    }
+
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -540,28 +706,6 @@ static void decode_video_packet(MediaDecoder *d, AVPacket *pkt)
         }
         handle_video_frame(d, d->vframe);
         av_frame_unref(d->vframe);
-    }
-}
-
-static void decode_audio_packet(MediaDecoder *d, AVPacket *pkt)
-{
-    if (!d->actx) {
-        return;
-    }
-    int ret = avcodec_send_packet(d->actx, pkt);
-    if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
-        return;
-    }
-    for (;;) {
-        ret = avcodec_receive_frame(d->actx, d->aframe);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-            break;
-        }
-        if (ret < 0) {
-            break;
-        }
-        handle_audio_frame(d, d->aframe);
-        av_frame_unref(d->aframe);
     }
 }
 
@@ -666,17 +810,10 @@ static bool setup_decoders(MediaDecoder *d)
     if (!open_video_decoder(d)) {
         return false;
     }
-    d->audio_ok = setup_audio(d);
     d->pkt = av_packet_alloc();
     if (!d->pkt) {
         fail_decoder(d, "out of memory", 0);
         return false;
-    }
-    if (d->audio_ok) {
-        d->aframe = av_frame_alloc();
-        if (!d->aframe) {
-            d->audio_ok = false;
-        }
     }
     return true;
 }
@@ -694,16 +831,10 @@ static void do_seek(MediaDecoder *d, double target, bool preview)
     if (d->vctx) {
         avcodec_flush_buffers(d->vctx);
     }
-    if (d->actx) {
-        avcodec_flush_buffers(d->actx);
-    }
     SDL_LockMutex(d->mu);
     queue_flush_locked(d);
     d->seek_target = target;
     SDL_UnlockMutex(d->mu);
-    if (d->astream) {
-        SDL_ClearAudioStream(d->astream);
-    }
     double half_frame = 0.5 / (d->fps > 0.0 ? d->fps : 30.0);
     /* A preview wants the frames along the way to the target: they are the
        feedback the scrub bar shows while the decoder catches up. An exact
@@ -714,7 +845,6 @@ static void do_seek(MediaDecoder *d, double target, bool preview)
         d->drop_until = 0.0;
     }
     d->last_vpts = target - 1.0 / (d->fps > 0.0 ? d->fps : 30.0);
-    d->audio_next = target;
     d->eof = false;
     d->flushing = false;
 }
@@ -845,15 +975,12 @@ static int decoder_thread_main(void *userdata)
                 continue;
             }
             flush_video_decoder(d);
-            flush_audio_decoder(d);
             d->eof = true;
             continue;
         }
 
         if (d->pkt->stream_index == d->vidx) {
             decode_video_packet(d, d->pkt);
-        } else if (d->audio_ok && d->pkt->stream_index == d->aidx && playing) {
-            decode_audio_packet(d, d->pkt);
         }
         av_packet_unref(d->pkt);
     }
@@ -1209,9 +1336,8 @@ MediaItem *media_open(const char *path, SDL_Renderer *renderer,
     }
     d->fmt = fmt;
     d->vidx = vidx;
-    d->aidx = aidx;
     d->vstream = fmt->streams[vidx];
-    d->astream_info = aidx >= 0 ? fmt->streams[aidx] : NULL;
+    d->path = SDL_strdup(path);
     d->fps = m->fps;
     d->use_nv12 = media_nv12_supported(renderer) && !SDL_getenv("FAFAN_NO_NV12");
     d->n_ready = 0;
@@ -1241,20 +1367,19 @@ MediaItem *media_open(const char *path, SDL_Renderer *renderer,
         return NULL;
     }
 
-    if (audio_device != 0 && m->has_audio) {
+    if (m->has_audio) {
         SDL_AudioSpec spec = {SDL_AUDIO_F32, AUDIO_CHANNELS, AUDIO_RATE};
         d->astream = SDL_CreateAudioStream(&spec, &spec);
-        if (d->astream) {
-            if (!SDL_BindAudioStream(audio_device, d->astream)) {
+        SDL_SetAtomicInt(&d->audio_bound, 0);
+        if (d->astream && audio_device != 0) {
+            if (SDL_BindAudioStream(audio_device, d->astream)) {
+                SDL_SetAtomicInt(&d->audio_bound, 1);
+            } else {
                 SDL_Log("fafan: could not bind audio stream: %s", SDL_GetError());
-                SDL_DestroyAudioStream(d->astream);
-                d->astream = NULL;
             }
         }
     }
-    if (!d->astream) {
-        m->has_audio = false;
-    }
+    m->audio_ready = d->astream != NULL && SDL_GetAtomicInt(&d->audio_bound) != 0;
     if (d->astream) {
         SDL_SetAudioStreamGain(d->astream, m->muted ? 0.0f : 1.0f);
     }
@@ -1272,6 +1397,21 @@ MediaItem *media_open(const char *path, SDL_Renderer *renderer,
         }
         media_close(m);
         return NULL;
+    }
+    if (m->has_audio && d->path) {
+        AudioWorker *aw = (AudioWorker *)SDL_calloc(1, sizeof(*aw));
+        if (aw) {
+            aw->d = d;
+            d->audio = aw;
+            aw->thread = SDL_CreateThread(audio_thread_main, "fafan-audio", aw);
+            if (!aw->thread) {
+                SDL_Log("fafan: could not start audio thread: %s", SDL_GetError());
+                d->audio = NULL;
+                SDL_free(aw);
+            }
+        } else {
+            SDL_Log("fafan: out of memory for audio worker");
+        }
     }
     return m;
 }
@@ -1504,6 +1644,27 @@ void media_apply_mute(MediaItem *m)
     SDL_SetAudioStreamGain(m->dec->astream, m->muted ? 0.0f : 1.0f);
 }
 
+bool media_attach_audio(MediaItem *m, SDL_AudioDeviceID audio_device)
+{
+    if (!m || !m->dec || !m->dec->astream || audio_device == 0) {
+        return false;
+    }
+    MediaDecoder *d = m->dec;
+    if (SDL_GetAtomicInt(&d->audio_bound)) {
+        m->audio_ready = true;
+        return true;
+    }
+    if (!SDL_BindAudioStream(audio_device, d->astream)) {
+        SDL_Log("fafan: could not bind audio stream: %s", SDL_GetError());
+        return false;
+    }
+    SDL_ClearAudioStream(d->astream);
+    SDL_SetAudioStreamGain(d->astream, m->muted ? 0.0f : 1.0f);
+    SDL_SetAtomicInt(&d->audio_bound, 1);
+    m->audio_ready = true;
+    return true;
+}
+
 double media_audio_queued_seconds(const MediaItem *m)
 {
     if (!m || !m->dec || !m->dec->astream) {
@@ -1523,12 +1684,38 @@ void media_close(MediaItem *m)
     }
     MediaDecoder *d = m->dec;
     if (d) {
-        if (d->thread) {
+        if (d->thread || d->audio) {
             SDL_LockMutex(d->mu);
             d->quit = true;
             SDL_UnlockMutex(d->mu);
+        }
+        if (d->thread) {
             SDL_WaitThread(d->thread, NULL);
             d->thread = NULL;
+        }
+        if (d->audio) {
+            AudioWorker *aw = d->audio;
+            if (aw->thread) {
+                SDL_WaitThread(aw->thread, NULL);
+                aw->thread = NULL;
+            }
+            if (aw->frame) {
+                av_frame_free(&aw->frame);
+            }
+            if (aw->pkt) {
+                av_packet_free(&aw->pkt);
+            }
+            if (aw->swr) {
+                swr_free(&aw->swr);
+            }
+            if (aw->ctx) {
+                avcodec_free_context(&aw->ctx);
+            }
+            if (aw->fmt) {
+                avformat_close_input(&aw->fmt);
+            }
+            SDL_free(aw);
+            d->audio = NULL;
         }
         if (d->astream) {
             SDL_DestroyAudioStream(d->astream);
@@ -1538,20 +1725,11 @@ void media_close(MediaItem *m)
             sws_freeContext(d->sws);
             d->sws = NULL;
         }
-        if (d->swr) {
-            swr_free(&d->swr);
-        }
         if (d->vctx) {
             avcodec_free_context(&d->vctx);
         }
-        if (d->actx) {
-            avcodec_free_context(&d->actx);
-        }
         if (d->vframe) {
             av_frame_free(&d->vframe);
-        }
-        if (d->aframe) {
-            av_frame_free(&d->aframe);
         }
         if (d->pkt) {
             av_packet_free(&d->pkt);
@@ -1566,6 +1744,7 @@ void media_close(MediaItem *m)
         if (d->fmt) {
             avformat_close_input(&d->fmt);
         }
+        SDL_free(d->path);
         SDL_DestroyMutex(d->mu);
         SDL_free(d);
         m->dec = NULL;

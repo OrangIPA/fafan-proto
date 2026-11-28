@@ -191,6 +191,29 @@ static void draw_chip(App *a, SDL_FRect r, const char *label, bool active,
               active ? active_color : COL_MUTED);
 }
 
+/* Persistent mute badge: a small speaker icon with a red slash when audio is
+   muted (or no output device is available). It floats over the picture, so it
+   gets a solid backing for contrast. */
+static void draw_mute_badge(App *a, SDL_FRect r, bool active)
+{
+    fill_rect(a->renderer, r, (SDL_Color){12, 12, 16, 215});
+    stroke_rect(a->renderer, r, active ? COL_ACCENT : with_alpha(COL_TEXT, 55), 1.0f);
+
+    SDL_Color c = active ? COL_TEXT : COL_MUTED;
+    fill_rect(a->renderer, (SDL_FRect){r.x + 5.0f, r.y + 8.0f, 3.0f, 6.0f}, c);
+    draw_triangle(a->renderer, r.x + 8.0f, r.y + 5.0f, 6.0f, 12.0f, c);
+
+    SDL_SetRenderDrawColor(a->renderer, c.r, c.g, c.b, c.a);
+    if (active) {
+        SDL_RenderLine(a->renderer, r.x + 16.0f, r.y + 8.0f, r.x + 16.0f, r.y + 14.0f);
+        SDL_RenderLine(a->renderer, r.x + 19.0f, r.y + 6.0f, r.x + 19.0f, r.y + 16.0f);
+    } else {
+        SDL_SetRenderDrawColor(a->renderer, COL_ERROR.r, COL_ERROR.g, COL_ERROR.b,
+                               COL_ERROR.a);
+        SDL_RenderLine(a->renderer, r.x + 15.0f, r.y + 6.0f, r.x + 20.0f, r.y + 16.0f);
+    }
+}
+
 /* The time currently on screen, which can lag the transport target while a
    seek is in flight. The frame counter should describe the pixels. */
 static double item_display_time(const MediaItem *m)
@@ -305,48 +328,50 @@ static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible
         draw_triangle(a->renderer, play.x + 8.0f, play.y + 6.0f, 10.0f, 12.0f, COL_TEXT);
     }
 
-    char cur[32];
-    char dur[32];
-    char frames[32];
-    char timebuf[96];
-    double shown = item_display_time(m);
-    fafan_format_time(shown, cur, sizeof(cur));
-    dur[0] = '\0';
-    frames[0] = '\0';
-    if (m->duration > 0.0) {
-        fafan_format_time(m->duration, dur, sizeof(dur));
-    }
-    format_frame_count(frames, sizeof(frames), m, shown);
-
-    if (frames[0]) {
-        if (r.w >= 560.0f && dur[0]) {
-            SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s   %s", cur, dur, frames);
-        } else if (r.w >= 430.0f) {
-            SDL_snprintf(timebuf, sizeof(timebuf), "%s   %s", cur, frames);
-        } else if (r.w >= 280.0f) {
-            SDL_snprintf(timebuf, sizeof(timebuf), "%s", frames);
-        } else {
-            int total = app_frame_count(m);
-            int frame = app_frame_index_at(m, shown) + 1;
-            SDL_snprintf(timebuf, sizeof(timebuf), "%d/%d", frame, total);
+    if (r.w >= 230.0f) {
+        char cur[32];
+        char dur[32];
+        char frames[32];
+        char timebuf[96];
+        double shown = item_display_time(m);
+        fafan_format_time(shown, cur, sizeof(cur));
+        dur[0] = '\0';
+        frames[0] = '\0';
+        if (m->duration > 0.0) {
+            fafan_format_time(m->duration, dur, sizeof(dur));
         }
-    } else if (m->duration > 0.0 && dur[0]) {
-        if (r.w > 420.0f) {
-            SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s", cur, dur);
+        format_frame_count(frames, sizeof(frames), m, shown);
+
+        if (frames[0]) {
+            if (r.w >= 560.0f && dur[0]) {
+                SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s   %s", cur, dur, frames);
+            } else if (r.w >= 430.0f) {
+                SDL_snprintf(timebuf, sizeof(timebuf), "%s   %s", cur, frames);
+            } else if (r.w >= 280.0f) {
+                SDL_snprintf(timebuf, sizeof(timebuf), "%s", frames);
+            } else {
+                int total = app_frame_count(m);
+                int frame = app_frame_index_at(m, shown) + 1;
+                SDL_snprintf(timebuf, sizeof(timebuf), "%d/%d", frame, total);
+            }
+        } else if (m->duration > 0.0 && dur[0]) {
+            if (r.w > 420.0f) {
+                SDL_snprintf(timebuf, sizeof(timebuf), "%s / %s", cur, dur);
+            } else {
+                SDL_snprintf(timebuf, sizeof(timebuf), "%s", cur);
+            }
         } else {
             SDL_snprintf(timebuf, sizeof(timebuf), "%s", cur);
         }
-    } else {
-        SDL_snprintf(timebuf, sizeof(timebuf), "%s", cur);
+        draw_text(a->renderer, a->font_ui, timebuf, play.x + play.w + 9.0f,
+                  strip.y + 9.0f, COL_TEXT);
     }
-    draw_text(a->renderer, a->font_ui, timebuf, play.x + play.w + 9.0f,
-              strip.y + 9.0f, COL_TEXT);
 
     if (loop.w > 0.0f) {
         draw_chip(a, loop, "L", m->loop, COL_TEAL);
     }
     if (mute.w > 0.0f) {
-        draw_chip(a, mute, "M", !m->muted, COL_ACCENT);
+        draw_chip(a, mute, "M", !m->muted && m->audio_ready, COL_ACCENT);
     }
 
     if (m->decode_failed) {
@@ -426,6 +451,13 @@ static void render_item(App *a, MediaItem *m)
     if (m->is_video) {
         bool hud_visible = app_item_hud_visible(a, m);
         render_video_hud(a, m, r, hud_visible);
+
+        /* A stable mute target. The hover HUD can vanish when the pointer
+           leaves the item or the item is small; this badge stays put. */
+        SDL_FRect audio_badge;
+        if (app_item_audio_badge_rect(a, m, &audio_badge)) {
+            draw_mute_badge(a, audio_badge, !m->muted && m->audio_ready);
+        }
 
         if (hovered && m->duration > 0.0) {
             SDL_FRect play, mute, loop, bar;
@@ -538,23 +570,35 @@ static void render_bars(App *a)
         if (m->is_video) {
             char dur[32];
             int frames = app_frame_count(m);
+            const char *audio_state;
+            if (!m->has_audio) {
+                audio_state = "no audio";
+            } else if (!m->audio_ready) {
+                audio_state = "no output";
+            } else if (m->muted) {
+                audio_state = "muted";
+            } else {
+                audio_state = "audio";
+            }
             if (m->duration > 0.0) {
                 fafan_format_time(m->duration, dur, sizeof(dur));
                 if (frames > 0) {
-                    SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %d frames  %s%s",
-                                 m->src_w, m->src_h, m->fps, frames, dur,
+                    SDL_snprintf(meta, sizeof(meta),
+                                 "%dx%d  %.2f fps  %d frames  %s  %s%s", m->src_w,
+                                 m->src_h, m->fps, frames, dur, audio_state,
                                  m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2
                                      ? "  synced"
                                      : "");
                 } else {
-                    SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %s%s", m->src_w,
-                                 m->src_h, m->fps, dur,
+                    SDL_snprintf(meta, sizeof(meta), "%dx%d  %.2f fps  %s  %s%s",
+                                 m->src_w, m->src_h, m->fps, dur, audio_state,
                                  m->sync_group > 0 && app_group_size(a, m->sync_group) >= 2
                                      ? "  synced"
                                      : "");
                 }
             } else {
-                SDL_snprintf(meta, sizeof(meta), "%dx%d  video", m->src_w, m->src_h);
+                SDL_snprintf(meta, sizeof(meta), "%dx%d  video  %s", m->src_w, m->src_h,
+                             audio_state);
             }
             SDL_snprintf(right, sizeof(right), "%s   |   %s", m->name, meta);
         } else {
@@ -693,7 +737,7 @@ static void render_help(App *a)
               (SDL_Color){0, 0, 0, 170});
 
     float pw = fminf(900.0f, (float)a->win_w - 40.0f);
-    float ph = fminf(480.0f, (float)a->win_h - 40.0f);
+    float ph = fminf(520.0f, (float)a->win_h - 40.0f);
     SDL_FRect panel = {(float)a->win_w * 0.5f - pw * 0.5f,
                        (float)a->win_h * 0.5f - ph * 0.5f, pw, ph};
     draw_panel(a->renderer, panel, (SDL_Color){22, 22, 28, 252}, COL_PANEL_BORDER);
@@ -724,6 +768,8 @@ static void render_help(App *a)
     help_line2(a, col1, y, "ctrl + scroll", "resize item", key_off);
     y += lh;
     help_line2(a, col1, y, "double click", "play / pause", key_off);
+    y += lh;
+    help_line2(a, col1, y, "speaker badge", "mute / unmute clip", key_off);
     y += lh + 14.0f;
 
     draw_text(a->renderer, a->font_ui, "BOARD", col1, y, COL_ACCENT);
@@ -759,6 +805,8 @@ static void render_help(App *a)
     help_line2(a, col2, y, "home / end", "start / end", key_off);
     y += lh;
     help_line2(a, col2, y, "scrub bar", "frame preview", key_off);
+    y += lh;
+    help_line2(a, col2, y, "T", "test audio output", key_off);
     y += lh + 14.0f;
 
     draw_text(a->renderer, a->font_ui, "TIME SYNC", col2, y, COL_ACCENT);
@@ -778,12 +826,25 @@ static void render_help(App *a)
               "Synced clips share media time.", col2, y, COL_DIM);
     y += lh;
     draw_text(a->renderer, a->font_ui,
-              "Only anchor audio is unmuted.", col2, y, COL_DIM);
+              "Only one clip's audio is unmuted.", col2, y, COL_DIM);
     y += lh;
 
     draw_text(a->renderer, a->font_small,
               "fafan " FAFAN_VERSION "  -  SDL3 + FFmpeg  -  drag & drop, compare, sync",
               panel.x + 24.0f, panel.y + panel.h - 24.0f, COL_DIM);
+
+    char audio[256];
+    if (a->audio_device) {
+        const char *driver = SDL_GetCurrentAudioDriver();
+        const char *device = SDL_GetAudioDeviceName(a->audio_device);
+        SDL_snprintf(audio, sizeof(audio), "audio: %s  |  %s", driver ? driver : "?",
+                     device ? device : "?");
+    } else {
+        SDL_snprintf(audio, sizeof(audio), "audio: no output device");
+    }
+    fafan_ascii_sanitize(audio);
+    draw_text(a->renderer, a->font_small, audio, panel.x + 24.0f,
+              panel.y + panel.h - 42.0f, COL_DIM);
 }
 
 void app_render(App *a)

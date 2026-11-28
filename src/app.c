@@ -9,8 +9,8 @@
 #include <string.h>
 
 #define MAX_FILES_PER_BATCH 256
-#define HUD_MIN_W 200.0f
-#define HUD_MIN_H 120.0f
+#define HUD_MIN_W 120.0f
+#define HUD_MIN_H 90.0f
 #define ZOOM_MIN 0.05f
 #define ZOOM_MAX 12.0f
 
@@ -234,6 +234,49 @@ void app_item_hud_rects(const App *a, const MediaItem *item,
     }
 }
 
+bool app_item_audio_badge_rect(const App *a, const MediaItem *item, SDL_FRect *out)
+{
+    if (out) {
+        *out = (SDL_FRect){0, 0, 0, 0};
+    }
+    if (!a || !item || !item->is_video || !item->has_audio || a->zoom <= 0.08f) {
+        return false;
+    }
+    SDL_FRect r;
+    app_item_screen_rect(a, item, &r);
+    if (r.w < 90.0f || r.h < 56.0f) {
+        return false;
+    }
+
+    const float size = 22.0f;
+    float x = r.x + r.w - size - 8.0f;
+    float y = r.y + 8.0f;
+    /* Keep the badge out from under the fixed top/bottom bars and inside the
+       window when the item is partially scrolled off-screen. */
+    float top_limit = 44.0f + 6.0f;
+    float bottom_limit = (float)a->win_h - 30.0f - 6.0f;
+    if (y < top_limit) {
+        y = top_limit;
+    }
+    if (y + size > bottom_limit) {
+        y = bottom_limit - size;
+    }
+    if (x + size > (float)a->win_w - 6.0f) {
+        x = (float)a->win_w - size - 6.0f;
+    }
+    if (x < 6.0f) {
+        x = 6.0f;
+    }
+    if (y < r.y + 2.0f || y + size > r.y + r.h - 2.0f ||
+        x < r.x + 2.0f || x + size > r.x + r.w - 2.0f) {
+        return false;
+    }
+    if (out) {
+        *out = (SDL_FRect){x, y, size, size};
+    }
+    return true;
+}
+
 static MediaItem *app_item_at(const App *a, float sx, float sy)
 {
     for (int i = a->item_count - 1; i >= 0; i--) {
@@ -390,11 +433,128 @@ void app_toast(App *a, const char *fmt, ...)
     a->toast_until_ns = a->now_ns + fafan_seconds_to_ns(3.6);
 }
 
+static void app_bind_pending_audio(App *a)
+{
+    if (!a->audio_device) {
+        return;
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->is_video && m->has_audio && !m->audio_ready) {
+            media_attach_audio(m, a->audio_device);
+        }
+    }
+}
+
+/* Opens the default playback device with SDL's preferred format. Audio
+   streams are converted to the device format when they are bound, so a
+   device that only does 44.1 kHz or S16 still works. */
+static bool app_open_audio(App *a, bool log_failure)
+{
+    if (a->audio_device) {
+        return true;
+    }
+    if (!a->audio_subsystem) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            if (log_failure) {
+                SDL_Log("fafan: audio subsystem unavailable: %s", SDL_GetError());
+            }
+            return false;
+        }
+        a->audio_subsystem = true;
+    }
+    a->audio_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, NULL);
+    if (!a->audio_device) {
+        if (log_failure) {
+            SDL_Log("fafan: audio unavailable: %s", SDL_GetError());
+        }
+        return false;
+    }
+    a->audio_ok = true;
+    SDL_AudioSpec devspec;
+    int sample_frames = 0;
+    if (SDL_GetAudioDeviceFormat(a->audio_device, &devspec, &sample_frames)) {
+        const char *devname = SDL_GetAudioDeviceName(a->audio_device);
+        SDL_Log("fafan: audio=%s device='%s' %d Hz %d ch format=0x%x buffer=%d",
+                SDL_GetCurrentAudioDriver(), devname ? devname : "?", devspec.freq,
+                devspec.channels, (unsigned)devspec.format, sample_frames);
+    } else {
+        SDL_Log("fafan: audio=%s", SDL_GetCurrentAudioDriver());
+    }
+    app_bind_pending_audio(a);
+    return true;
+}
+
+static void app_stop_test_tone(App *a)
+{
+    if (a->test_tone) {
+        SDL_DestroyAudioStream(a->test_tone);
+        a->test_tone = NULL;
+    }
+    a->test_tone_until_ns = 0;
+}
+
+/* Plays a short tone through the same device the clips use. This makes it
+   possible to distinguish "no media audio" from "the app is routed to the
+   wrong sink" without leaving fafan. */
+static void app_play_test_tone(App *a)
+{
+    app_stop_test_tone(a);
+    if (!a->audio_device) {
+        app_open_audio(a, false);
+    }
+    if (!a->audio_device) {
+        app_toast(a, "No audio output device");
+        return;
+    }
+
+    SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, 48000};
+    SDL_AudioStream *stream = SDL_CreateAudioStream(&spec, &spec);
+    if (!stream) {
+        app_toast(a, "Could not create audio stream: %s", SDL_GetError());
+        return;
+    }
+    if (!SDL_BindAudioStream(a->audio_device, stream)) {
+        app_toast(a, "Could not bind audio stream: %s", SDL_GetError());
+        SDL_DestroyAudioStream(stream);
+        return;
+    }
+
+    const int frames = 43200; /* 0.9 s at 48 kHz */
+    float *samples = (float *)SDL_malloc((size_t)frames * 2u * sizeof(float));
+    if (!samples) {
+        SDL_DestroyAudioStream(stream);
+        app_toast(a, "Out of memory for test tone");
+        return;
+    }
+    for (int i = 0; i < frames; i++) {
+        float v = 0.22f * sinf((float)(6.283185307179586 * 440.0 * (double)i / 48000.0));
+        samples[i * 2] = v;
+        samples[i * 2 + 1] = v;
+    }
+    if (!SDL_PutAudioStreamData(stream, samples,
+                                frames * 2 * (int)sizeof(float))) {
+        SDL_free(samples);
+        SDL_DestroyAudioStream(stream);
+        app_toast(a, "Could not queue test tone: %s", SDL_GetError());
+        return;
+    }
+    SDL_free(samples);
+    SDL_SetAudioStreamGain(stream, 1.0f);
+    a->test_tone = stream;
+    a->test_tone_until_ns = SDL_GetTicksNS() + fafan_seconds_to_ns(1.2);
+    const char *devname = SDL_GetAudioDeviceName(a->audio_device);
+    app_toast(a, "Test tone: %s", devname ? devname : "default device");
+}
+
 void app_add_paths(App *a, const char *const *paths, int count,
                    float sx, float sy, bool has_pos)
 {
     if (!a || !paths || count <= 0) {
         return;
+    }
+    if (!a->audio_device) {
+        app_open_audio(a, false);
     }
     if (!has_pos) {
         sx = (float)a->win_w * 0.5f;
@@ -444,10 +604,13 @@ void app_add_paths(App *a, const char *const *paths, int count,
                     err[0] ? err : "unknown error");
             continue;
         }
-        SDL_Log("fafan: loaded '%s' kind=%s duration=%.3f tex=%dx%d audio=%d",
+        SDL_Log("fafan: loaded '%s' kind=%s duration=%.3f tex=%dx%d audio=%d ready=%d",
                 m->name, m->is_video ? "video" : "image", m->duration, m->src_w,
-                m->src_h, m->has_audio);
+                m->src_h, m->has_audio, m->audio_ready);
         app_append_item(a, m);
+    }
+    if (a->audio_device) {
+        app_bind_pending_audio(a);
     }
     int added = a->item_count - before;
     strvec_free(&files);
@@ -638,18 +801,7 @@ bool app_init(App *a, int width, int height, bool fullscreen)
     a->pan_x = (float)a->win_w * 0.5f;
     a->pan_y = (float)a->win_h * 0.5f;
 
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, 48000};
-        a->audio_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
-        if (a->audio_device) {
-            a->audio_ok = true;
-            SDL_Log("fafan: audio=%s", SDL_GetCurrentAudioDriver());
-        } else {
-            SDL_Log("fafan: audio unavailable: %s", SDL_GetError());
-        }
-    } else {
-        SDL_Log("fafan: audio subsystem unavailable: %s", SDL_GetError());
-    }
+    app_open_audio(a, true);
 
     a->font_ui = font_create(a->renderer, 2);
     a->font_big = font_create(a->renderer, 3);
@@ -681,6 +833,15 @@ bool app_init(App *a, int width, int height, bool fullscreen)
         a->drop_y = (float)a->win_h * 0.5f;
         a->drop_last_ns = a->now_ns;
     }
+
+    const char *audio_driver = SDL_GetCurrentAudioDriver();
+    if (a->audio_ok && audio_driver &&
+        (SDL_strcasecmp(audio_driver, "dummy") == 0 ||
+         SDL_strcasecmp(audio_driver, "disk") == 0)) {
+        SDL_Log("fafan: warning: audio driver '%s' produces no audible output",
+                audio_driver);
+        app_toast(a, "Audio driver '%s' produces no sound", audio_driver);
+    }
     return true;
 }
 
@@ -711,6 +872,7 @@ void app_shutdown(App *a)
         a->load_mu = NULL;
     }
     if (a->audio_device) {
+        app_stop_test_tone(a);
         SDL_CloseAudioDevice(a->audio_device);
         a->audio_device = 0;
     }
@@ -826,6 +988,9 @@ void app_select_all(App *a)
 
 static void set_targets_playing(App *a, MediaItem **targets, int n, bool playing)
 {
+    if (playing && !a->audio_device) {
+        app_open_audio(a, false);
+    }
     uint64_t now = SDL_GetTicksNS();
     for (int i = 0; i < n; i++) {
         MediaItem *m = targets[i];
@@ -849,14 +1014,14 @@ void app_toggle_playback(App *a)
         }
         return;
     }
-    bool any_paused = false;
+    bool any_playing = false;
     for (int i = 0; i < n; i++) {
-        if (!targets[i]->playing) {
-            any_paused = true;
+        if (targets[i]->playing) {
+            any_playing = true;
             break;
         }
     }
-    set_targets_playing(a, targets, n, any_paused);
+    set_targets_playing(a, targets, n, !any_playing);
     SDL_free(targets);
 }
 
@@ -1061,6 +1226,33 @@ void app_sync_selected(App *a, bool to_zero)
     if (!anchor || !anchor->selected || !anchor->is_video) {
         anchor = videos[0];
     }
+
+    /* The time anchor is not necessarily a clip with usable audio. Pick the
+       anchor when it can play sound, otherwise the first audio-ready member
+       so syncing a silent animatic against a soundtrack does not silence the
+       whole group. */
+    MediaItem *audio_anchor = NULL;
+    if (anchor->has_audio && anchor->audio_ready) {
+        audio_anchor = anchor;
+    }
+    for (int i = 0; i < n && !audio_anchor; i++) {
+        if (videos[i]->has_audio && videos[i]->audio_ready) {
+            audio_anchor = videos[i];
+        }
+    }
+    if (!audio_anchor) {
+        if (anchor->has_audio) {
+            audio_anchor = anchor;
+        } else {
+            for (int i = 0; i < n; i++) {
+                if (videos[i]->has_audio) {
+                    audio_anchor = videos[i];
+                    break;
+                }
+            }
+        }
+    }
+
     double target = to_zero ? 0.0 : anchor->time;
     bool playing = anchor->playing;
     int group = a->next_group_id++;
@@ -1077,7 +1269,7 @@ void app_sync_selected(App *a, bool to_zero)
         m->tick_ns = now;
         m->playing = playing;
         if (m->has_audio) {
-            m->muted = (m != anchor);
+            m->muted = (m != audio_anchor);
         }
         media_apply_mute(m);
         if (playing) {
@@ -1091,8 +1283,19 @@ void app_sync_selected(App *a, bool to_zero)
 
     char tbuf[32];
     fafan_format_time(target, tbuf, sizeof(tbuf));
-    app_toast(a, "Synced %d videos at %s%s", n, tbuf,
-              anchor->has_audio ? " (anchor audio only - M to unmute)" : "");
+    if (audio_anchor && audio_anchor->audio_ready) {
+        if (audio_anchor == anchor) {
+            app_toast(a, "Synced %d videos at %s (anchor audio only - M to unmute)", n,
+                      tbuf);
+        } else {
+            app_toast(a, "Synced %d videos at %s (audio: %s - M to unmute)", n, tbuf,
+                      audio_anchor->name);
+        }
+    } else if (audio_anchor) {
+        app_toast(a, "Synced %d videos at %s (no audio output)", n, tbuf);
+    } else {
+        app_toast(a, "Synced %d videos at %s", n, tbuf);
+    }
     SDL_free(videos);
 }
 
@@ -1141,10 +1344,14 @@ void app_toggle_mute_selected(App *a)
     }
     int n = collect_targets(a, targets, a->item_count, false);
     int n_audio = 0;
+    int n_ready = 0;
     bool any_unmuted = false;
     for (int i = 0; i < n; i++) {
         if (targets[i]->has_audio) {
             n_audio++;
+            if (targets[i]->audio_ready) {
+                n_ready++;
+            }
             if (!targets[i]->muted) {
                 any_unmuted = true;
             }
@@ -1163,8 +1370,12 @@ void app_toggle_mute_selected(App *a)
         targets[i]->muted = mute;
         media_apply_mute(targets[i]);
     }
-    app_toast(a, "%sd %d video%s", mute ? "Mute" : "Unmute", n_audio,
-              n_audio == 1 ? "" : "s");
+    if (n_ready == 0) {
+        app_toast(a, "No audio output device");
+    } else {
+        app_toast(a, "%sd %d video%s", mute ? "Mute" : "Unmute", n_audio,
+                  n_audio == 1 ? "" : "s");
+    }
     SDL_free(targets);
 }
 
@@ -1294,20 +1505,6 @@ void app_toggle_fullscreen(App *a)
 /* Playback clock                                                             */
 /* ------------------------------------------------------------------------- */
 
-static void app_pause_group(App *a, MediaItem *item)
-{
-    for (int i = 0; i < a->item_count; i++) {
-        MediaItem *m = a->items[i];
-        if (!m->is_video) {
-            continue;
-        }
-        if (m == item || (item->sync_group > 0 && m->sync_group == item->sync_group)) {
-            m->playing = false;
-            media_playback_changed(m, false);
-        }
-    }
-}
-
 static void app_handle_end(App *a, MediaItem *item)
 {
     if (item->loop && item->duration > 0.0) {
@@ -1315,37 +1512,21 @@ static void app_handle_end(App *a, MediaItem *item)
         if (overflow < 0.0) {
             overflow = 0.0;
         }
-        if (item->sync_group > 0) {
-            for (int i = 0; i < a->item_count; i++) {
-                MediaItem *m = a->items[i];
-                if (!m->is_video || m->sync_group != item->sync_group) {
-                    continue;
-                }
-                double t = overflow;
-                if (m->duration > 0.0 && t > m->duration) {
-                    t = 0.0;
-                }
-                m->time = t;
-                m->tick_ns = a->now_ns;
-                media_request_seek(m, t);
-            }
-        } else {
-            item->time = overflow;
-            item->tick_ns = a->now_ns;
-            media_request_seek(item, overflow);
-        }
+        overflow = fmod(overflow, item->duration);
+        item->time = overflow;
+        item->tick_ns = a->now_ns;
+        media_request_seek(item, overflow);
         return;
     }
 
+    /* Different clips can have different lengths. Stop only this clip at its
+       last frame; the rest of a sync group keeps playing (and audio keeps
+       going) instead of the shortest clip pausing everyone. */
     if (item->duration > 0.0) {
         item->time = item->duration;
     }
-    if (item->sync_group > 0) {
-        app_pause_group(a, item);
-    } else {
-        item->playing = false;
-        media_playback_changed(item, false);
-    }
+    item->playing = false;
+    media_playback_changed(item, false);
 }
 
 static void app_update_clocks(App *a)
@@ -1558,13 +1739,13 @@ static void app_click_hud(App *a, MediaItem *item, float mx, float my)
         MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
         if (targets) {
             int n = collect_group_targets(a, item, targets, a->item_count);
-            bool any_paused = false;
+            bool any_playing = false;
             for (int i = 0; i < n; i++) {
-                if (!targets[i]->playing) {
-                    any_paused = true;
+                if (targets[i]->playing) {
+                    any_playing = true;
                 }
             }
-            set_targets_playing(a, targets, n, any_paused);
+            set_targets_playing(a, targets, n, !any_playing);
             SDL_free(targets);
         }
         return;
@@ -1572,6 +1753,11 @@ static void app_click_hud(App *a, MediaItem *item, float mx, float my)
     if (mute.w > 0.0f && point_in_rect(mx, my, &mute)) {
         item->muted = !item->muted;
         media_apply_mute(item);
+        if (!item->audio_ready) {
+            app_toast(a, "No audio output device");
+        } else {
+            app_toast(a, "%s %s", item->muted ? "Muted" : "Unmuted", item->name);
+        }
         return;
     }
     if (loop.w > 0.0f && point_in_rect(mx, my, &loop)) {
@@ -1620,6 +1806,11 @@ static void app_end_key(App *a, SDL_Keycode key, SDL_Keymod mod, bool repeat)
     case SDLK_SPACE:
         if (!repeat) {
             app_toggle_playback(a);
+        }
+        break;
+    case SDLK_T:
+        if (!repeat) {
+            app_play_test_tone(a);
         }
         break;
     case SDLK_LEFT:
@@ -1844,7 +2035,25 @@ void app_handle_event(App *a, const SDL_Event *event)
         if (event->button.button == SDL_BUTTON_LEFT) {
             MediaItem *hit = app_item_at(a, mx, my);
             if (hit) {
+                /* Refresh hover immediately: the stored hover is from the
+                   previous frame and would hide HUD buttons for a fast
+                   move-and-click. */
+                a->hover = hit;
                 if (hit->is_video) {
+                    SDL_FRect audio_badge;
+                    if (app_item_audio_badge_rect(a, hit, &audio_badge) &&
+                        point_in_rect(mx, my, &audio_badge)) {
+                        hit->muted = !hit->muted;
+                        media_apply_mute(hit);
+                        if (!hit->audio_ready) {
+                            app_toast(a, "No audio output device");
+                        } else {
+                            app_toast(a, "%s %s", hit->muted ? "Muted" : "Unmuted",
+                                      hit->name);
+                        }
+                        a->anchor = hit;
+                        break;
+                    }
                     SDL_FRect play, mute, loop, bar;
                     app_item_hud_rects(a, hit, &play, &mute, &loop, &bar);
                     if (play.w > 0.0f || mute.w > 0.0f || loop.w > 0.0f) {
@@ -1881,13 +2090,13 @@ void app_handle_event(App *a, const SDL_Event *event)
                         (size_t)a->item_count * sizeof(MediaItem *));
                     if (targets) {
                         int n = collect_group_targets(a, hit, targets, a->item_count);
-                        bool any_paused = false;
+                        bool any_playing = false;
                         for (int i = 0; i < n; i++) {
-                            if (!targets[i]->playing) {
-                                any_paused = true;
+                            if (targets[i]->playing) {
+                                any_playing = true;
                             }
                         }
-                        set_targets_playing(a, targets, n, any_paused);
+                        set_targets_playing(a, targets, n, !any_playing);
                         SDL_free(targets);
                     }
                     break;
@@ -2006,6 +2215,16 @@ void app_handle_event(App *a, const SDL_Event *event)
 void app_update(App *a)
 {
     a->now_ns = SDL_GetTicksNS();
+
+    /* If the system had no audio device when the app started (or the device
+       arrived late), keep trying so loading/playing a clip picks it up. */
+    if (!a->audio_device && a->now_ns >= a->audio_retry_ns) {
+        a->audio_retry_ns = a->now_ns + fafan_seconds_to_ns(5.0);
+        app_open_audio(a, false);
+    }
+    if (a->test_tone && a->now_ns >= a->test_tone_until_ns) {
+        app_stop_test_tone(a);
+    }
 
     int lw = a->win_w;
     int lh = a->win_h;
@@ -2192,6 +2411,39 @@ static bool test_mouse(App *a, MediaItem *item)
         return false;
     }
 
+    /* The persistent speaker badge must be clickable even when the item is
+       selected and the hover HUD is also visible. */
+    if (item->has_audio) {
+        SDL_FRect badge;
+        if (!app_item_audio_badge_rect(a, item, &badge)) {
+            return false;
+        }
+        bool was_muted = item->muted;
+        float bx = badge.x + badge.w * 0.5f;
+        float by = badge.y + badge.h * 0.5f;
+        for (int pass = 0; pass < 2; pass++) {
+            SDL_zero(e);
+            e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+            e.button.button = SDL_BUTTON_LEFT;
+            e.button.down = true;
+            e.button.clicks = 1;
+            e.button.x = bx;
+            e.button.y = by;
+            app_handle_event(a, &e);
+            SDL_zero(e);
+            e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            e.button.button = SDL_BUTTON_LEFT;
+            e.button.x = bx;
+            e.button.y = by;
+            app_handle_event(a, &e);
+            test_frame(a, 0);
+            if (item->muted == was_muted) {
+                return false;
+            }
+            was_muted = item->muted;
+        }
+    }
+
     /* Drag the item a little. */
     float old_x = item->x;
     float cx = r.x + r.w * 0.5f;
@@ -2368,13 +2620,15 @@ bool app_run_selftest(App *a, const char *screenshot_path)
         return false;
     }
 
-    /* Sync all videos at the anchor time (0 while paused). */
+    /* Sync all videos at the anchor time (0 while paused). Pick the longest
+       clip as the test anchor so mixed-duration helper clips do not end and
+       freeze the anchor clock during the play test. */
     app_select_all(a);
     MediaItem *anchor = NULL;
-    for (int i = a->item_count - 1; i >= 0; i--) {
-        if (a->items[i]->is_video) {
-            anchor = a->items[i];
-            break;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->is_video && (!anchor || m->duration > anchor->duration)) {
+            anchor = m;
         }
     }
     if (!anchor) {
