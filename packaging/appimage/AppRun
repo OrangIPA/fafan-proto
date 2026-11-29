@@ -1,0 +1,7 @@
+#!/bin/sh
+# AppImage entry point. The runtime sets APPDIR; fall back to the directory this
+# script lives in so the AppDir also works when run unpacked.
+set -e
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$here/usr/bin/fafan" "$@"

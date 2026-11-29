@@ -1,6 +1,8 @@
 build/
 build-*/
 out/
+AppDir/
+dist/
 samples/
 *.bmp
 *.o

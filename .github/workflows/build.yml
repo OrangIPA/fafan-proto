@@ -5,19 +5,49 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  SDL_VERSION: 3.4.20
+
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    container: fedora:latest
+  linux-appimage:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
-          dnf install -y gcc cmake ninja-build pkgconf-pkg-config SDL3-devel ffmpeg-free ffmpeg-free-devel mesa-libEGL
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            ffmpeg \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libvulkan-dev
+
+      # Ubuntu 24.04 has no SDL3 packages yet, so build the pinned release.
+      - name: Build SDL3
+        run: |
+          curl -fsSL -o "SDL3-${SDL_VERSION}.tar.gz" \
+            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL3-${SDL_VERSION}.tar.gz"
+          tar xf "SDL3-${SDL_VERSION}.tar.gz"
+          cmake -S "SDL3-${SDL_VERSION}" -B sdl-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build sdl-build
+          sudo cmake --install sdl-build
+          sudo ldconfig
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
 
       - name: Build
         run: cmake --build build
@@ -38,6 +68,38 @@ jobs:
           path: build/selftest.bmp
           if-no-files-found: ignore
 
+      - name: Package AppImage
+        run: |
+          set -euo pipefail
+          appdir="$PWD/AppDir"
+          rm -rf "$appdir"
+          DESTDIR="$appdir" cmake --install build --prefix /usr
+          install -Dm755 packaging/appimage/AppRun "$appdir/AppRun"
+          install -Dm644 packaging/appimage/fafan.desktop "$appdir/fafan.desktop"
+          install -Dm644 packaging/appimage/fafan.png "$appdir/fafan.png"
+          ln -s fafan.png "$appdir/.DirIcon"
+          bash scripts/bundle-appimage-libs.sh "$appdir"
+
+          mkdir -p dist
+          curl -fsSL -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream \
+            "$appdir" dist/fafan-linux-x86_64.AppImage
+
+      - name: Self test the AppImage
+        run: |
+          SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software \
+          FAFAN_NO_NV12=1 APPIMAGE_EXTRACT_AND_RUN=1 \
+          ./dist/fafan-linux-x86_64.AppImage --test --screenshot build/appimage-selftest.bmp \
+            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fafan-linux-x86_64-appimage
+          path: dist/fafan-linux-x86_64.AppImage
+          if-no-files-found: error
+
   windows:
     runs-on: windows-latest
     defaults:
@@ -56,25 +118,60 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-ntldd
 
-      - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFAFAN_CONSOLE=ON -DFFMPEG_ROOT=/ucrt64
+      - name: Configure (console build for tests)
+        run: >
+          cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DFAFAN_CONSOLE=ON -DFFMPEG_ROOT=/ucrt64
 
-      - name: Build
-        run: cmake --build build
+      - name: Build (console)
+        run: cmake --build build-test
 
       - name: Generate samples
-        run: bash scripts/make-samples.sh build/samples
+        run: bash scripts/make-samples.sh build-test/samples
 
       - name: Self test (offscreen, software renderer)
         run: |
           export SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software FAFAN_NO_NV12=1
-          ./build/fafan.exe --test --screenshot build/selftest.bmp \
-            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif
+          ./build-test/fafan.exe --test --screenshot build-test/selftest.bmp \
+            build-test/samples/a_blue.mp4 build-test/samples/b_green.mp4 build-test/samples/anim.gif
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: fafan-windows-screenshot
-          path: build/selftest.bmp
+          path: build-test/selftest.bmp
           if-no-files-found: ignore
+
+      - name: Configure release (GUI)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DFFMPEG_ROOT=/ucrt64
+
+      - name: Build release
+        run: cmake --build build
+
+      - name: Package portable folder
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist/fafan
+          cp build/fafan.exe README.md LICENSE dist/fafan/
+
+          dlls=$(ntldd -R build/fafan.exe | \
+            awk 'tolower($1) ~ /\.dll$/ && tolower($3) ~ /ucrt64/ { print $1 }' | sort -u)
+          if [ -z "$dlls" ]; then
+            echo "error: ntldd did not report any UCRT64 DLLs" >&2
+            exit 1
+          fi
+          for dll in $dlls; do
+            cp "/ucrt64/bin/$dll" dist/fafan/
+          done
+          ls -la dist/fafan
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fafan-windows-x64
+          path: dist/fafan
+          if-no-files-found: error

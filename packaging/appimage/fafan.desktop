@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=fafan
+GenericName=Reference Board
+Comment=Arrange images and videos on an infinite canvas
+Exec=fafan %F
+Icon=fafan
+Terminal=false
+Categories=Graphics;Viewer;
+StartupNotify=true

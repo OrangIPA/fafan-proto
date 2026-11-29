@@ -46,6 +46,18 @@ to the same media time** for side-by-side comparison.
 - Native **Windows** build (MSYS2/MinGW or MSVC + vcpkg).
 - No external UI toolkit, no SDL_image, no SDL_ttf. Just SDL3 + FFmpeg.
 
+## Download
+
+CI builds ready-to-run packages on every push; download them from the
+**Actions** tab of the repository (latest `build` run → Artifacts):
+
+- `fafan-linux-x86_64.AppImage` – self-contained Linux build. Download,
+  `chmod +x fafan-linux-x86_64.AppImage`, then run it. Built on Ubuntu 24.04,
+  so it needs glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+,
+  current Arch).
+- `fafan-windows-x64` – portable Windows build. Unzip the artifact anywhere and
+  run `fafan.exe`; the SDL3 and FFmpeg DLLs are included.
+
 ## Build
 
 Requirements:

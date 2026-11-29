@@ -68,7 +68,7 @@ struct MediaDecoder {
     AVCodecContext *vctx;
     int vidx;
     AVStream *vstream;
-    SwsContext *sws;
+    struct SwsContext *sws;
     AVFrame *vframe;
     AVPacket *pkt;
     int out_w;
@@ -1100,7 +1100,7 @@ static bool decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
     uint8_t *rgba = NULL;
     uint8_t *planes[4] = {0};
     int linesize[4] = {0};
-    SwsContext *sws = NULL;
+    struct SwsContext *sws = NULL;
     bool ok = false;
 
     if (!ctx || !pkt || !frame) {
