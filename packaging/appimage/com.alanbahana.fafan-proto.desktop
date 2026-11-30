@@ -8,3 +8,4 @@ Icon=fafan
 Terminal=false
 Categories=Graphics;Viewer;
 StartupNotify=true
+StartupWMClass=com.alanbahana.fafan-proto

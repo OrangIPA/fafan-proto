@@ -802,7 +802,7 @@ bool app_init(App *a, int width, int height, bool fullscreen)
     a->audio_device = 0;
     a->last_frame_ns = SDL_GetTicksNS();
 
-    SDL_SetAppMetadata("fafan", FAFAN_VERSION, "org.fafan.fafan");
+    SDL_SetAppMetadata("fafan", FAFAN_VERSION, "com.alanbahana.fafan-proto");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         SDL_Log("fafan: SDL_Init failed: %s", SDL_GetError());
         return false;

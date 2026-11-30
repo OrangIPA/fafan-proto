@@ -75,7 +75,7 @@ jobs:
           rm -rf "$appdir"
           DESTDIR="$appdir" cmake --install build --prefix /usr
           install -Dm755 packaging/appimage/AppRun "$appdir/AppRun"
-          install -Dm644 packaging/appimage/fafan.desktop "$appdir/fafan.desktop"
+          install -Dm644 packaging/appimage/com.alanbahana.fafan-proto.desktop "$appdir/com.alanbahana.fafan-proto.desktop"
           install -Dm644 packaging/appimage/fafan.png "$appdir/fafan.png"
           ln -s fafan.png "$appdir/.DirIcon"
           bash scripts/bundle-appimage-libs.sh "$appdir"
