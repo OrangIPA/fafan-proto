@@ -384,6 +384,33 @@ static void render_video_hud(App *a, MediaItem *m, SDL_FRect r, bool hud_visible
     }
 }
 
+/* Video titles sit just below the picture, not over it. They are drawn in a
+   layer below all media items, so another item may cover a title but a title
+   can never cover footage. */
+static void render_video_title(App *a, const MediaItem *m, SDL_FRect r)
+{
+    if (!m->is_video || !m->name[0] || a->zoom <= 0.06f) {
+        return;
+    }
+    const float pad = 6.0f;
+    if (r.w < 80.0f) {
+        return;
+    }
+    char label[256];
+    truncate_text(a->font_ui, m->name, r.w - pad * 2.0f, label, sizeof(label));
+    if (!label[0]) {
+        return;
+    }
+    float tw = (float)font_width(a->font_ui, label);
+    SDL_FRect bg = {r.x, r.y + r.h + 9.0f, fminf(tw + pad * 2.0f, r.w), 22.0f};
+    if (bg.y > (float)a->win_h || bg.x > (float)a->win_w ||
+        bg.x + bg.w < 0.0f) {
+        return;
+    }
+    fill_rect(a->renderer, bg, (SDL_Color){12, 12, 16, 200});
+    draw_text(a->renderer, a->font_ui, label, bg.x + pad, bg.y + 3.0f, COL_MUTED);
+}
+
 static void render_item(App *a, MediaItem *m)
 {
     SDL_FRect r;
@@ -1069,6 +1096,11 @@ void app_render(App *a)
     SDL_RenderClear(a->renderer);
 
     draw_grid(a);
+    for (int i = 0; i < a->item_count; i++) {
+        SDL_FRect r;
+        app_item_screen_rect(a, a->items[i], &r);
+        render_video_title(a, a->items[i], r);
+    }
     for (int i = 0; i < a->item_count; i++) {
         render_item(a, a->items[i]);
     }
