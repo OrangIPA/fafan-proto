@@ -2,6 +2,8 @@ name: build
 
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
   pull_request:
   workflow_dispatch:
 
@@ -175,3 +177,73 @@ jobs:
           name: fafan-windows-x64
           path: dist/fafan
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-appimage, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: tag '$GITHUB_REF_NAME' is not semver (expected vM.m.p)" >&2
+            exit 1
+          fi
+
+          project_version=$(sed -n '/^project(/,/)/{
+            s/^[[:space:]]*VERSION[[:space:]]\+\([0-9][0-9.]*\).*/\1/p
+          }' CMakeLists.txt | head -n1)
+          if [ -z "$project_version" ]; then
+            echo "error: could not read project VERSION from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_NAME" != "v${project_version}" ]; then
+            echo "error: tag '$GITHUB_REF_NAME' does not match project VERSION '$project_version' in CMakeLists.txt" >&2
+            exit 1
+          fi
+
+      - name: Download Linux AppImage
+        uses: actions/download-artifact@v4
+        with:
+          name: fafan-linux-x86_64-appimage
+          path: release/linux
+
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: fafan-windows-x64
+          path: release/windows-download
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mv release/linux/fafan-linux-x86_64.AppImage \
+            "release/fafan-${version}-linux-x86_64.AppImage"
+
+          mkdir -p release/windows/fafan
+          if [ -d release/windows-download/fafan ]; then
+            cp -a release/windows-download/fafan/. release/windows/fafan/
+          else
+            cp -a release/windows-download/. release/windows/fafan/
+          fi
+          (cd release/windows && zip -qr "$GITHUB_WORKSPACE/release/fafan-${version}-windows-x64.zip" fafan)
+          ls -lh release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "fafan $tag" --generate-notes
+          gh release upload "$tag" \
+            release/fafan-*-linux-x86_64.AppImage \
+            release/fafan-*-windows-x64.zip \
+            --clobber

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(fafan
-    VERSION 0.1.0
+    VERSION 0.0.1
     DESCRIPTION "fafan - a PureRef-like reference board for images and videos"
     LANGUAGES C)
 
@@ -102,6 +102,9 @@ add_executable(fafan
 
 target_include_directories(fafan PRIVATE src third_party)
 target_link_libraries(fafan PRIVATE ${FAFAN_SDL_TARGET} ${FAFAN_FFMPEG_TARGET})
+
+# Single source of truth for the app version: the project() VERSION above.
+target_compile_definitions(fafan PRIVATE FAFAN_VERSION="${PROJECT_VERSION}")
 
 if(FAFAN_CONSOLE)
     target_compile_definitions(fafan PRIVATE FAFAN_CONSOLE=1)

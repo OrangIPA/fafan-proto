@@ -50,15 +50,17 @@ to the same media time** for side-by-side comparison.
 
 ## Download
 
-CI builds ready-to-run packages on every push; download them from the
-**Actions** tab of the repository (latest `build` run → Artifacts):
+Tagged releases (`vM.m.p`) are published on the
+[Releases page](https://github.com/OrangIPA/fafan-proto/releases):
 
-- `fafan-linux-x86_64.AppImage` – self-contained Linux build. Download,
-  `chmod +x fafan-linux-x86_64.AppImage`, then run it. Built on Ubuntu 24.04,
-  so it needs glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+,
-  current Arch).
-- `fafan-windows-x64` – portable Windows build. Unzip the artifact anywhere and
-  run `fafan.exe`; the SDL3 and FFmpeg DLLs are included.
+- `fafan-<version>-linux-x86_64.AppImage` – self-contained Linux build.
+  Download, `chmod +x` it, then run it. Built on Ubuntu 24.04, so it needs
+  glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+, current Arch).
+- `fafan-<version>-windows-x64.zip` – portable Windows build. Unzip it anywhere
+  and run `fafan.exe`; the SDL3 and FFmpeg DLLs are included.
+
+CI also builds packages on every push; untagged builds are available from the
+**Actions** tab (latest `build` run → Artifacts).
 
 ## Build
 
