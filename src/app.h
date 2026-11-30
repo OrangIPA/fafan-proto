@@ -3,6 +3,7 @@
 
 #include <SDL3/SDL.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "font.h"
@@ -20,6 +21,23 @@ typedef enum DragMode {
 #define HUD_STRIP_H 39.0f
 #define HUD_BAR_H 12.0f
 #define HUD_COMPACT_BAR_H 6.0f
+
+#define BOARD_PATH_CAP 4096
+#define BOARD_NAME_CAP 192
+
+/* Dropdown layout shared by input hit testing and drawing. */
+#define BOARD_MENU_PAD 8.0f
+#define BOARD_NEW_ROW_H 30.0f
+#define BOARD_MENU_ROW_H 24.0f
+#define BOARD_ACTION_W 38.0f
+#define BOARD_ACTION_H 18.0f
+#define BOARD_ACTION_GAP 4.0f
+
+typedef struct BoardEntry {
+    char name[BOARD_NAME_CAP];
+    char path[BOARD_PATH_CAP];
+    Sint64 mtime_ns;
+} BoardEntry;
 
 typedef struct App {
     SDL_Window *window;
@@ -96,10 +114,27 @@ typedef struct App {
     char **load_paths;
     int load_count;
     int load_cap;
-    char *save_path;
 
-    /* Board file currently open (empty when unsaved) */
-    char board_path[4096];
+    /* Board storage and dropdown state */
+    char board_dir[BOARD_PATH_CAP];
+    BoardEntry *boards;
+    int board_count;
+    int board_cap;
+    bool board_menu_open;
+    int board_menu_scroll;
+    bool board_rename_active;
+    bool board_delete_active;
+    char board_dialog_path[BOARD_PATH_CAP];
+    char rename_text[BOARD_NAME_CAP];
+    int rename_cursor;
+
+    /* Board file currently open (empty only during a board transition) */
+    char board_path[BOARD_PATH_CAP];
+
+    /* Autosave: signature of the last persisted board state. */
+    uint64_t autosave_signature;
+    uint64_t autosave_due_ns;
+    bool autosave_pending;
 
     /* UI */
     char toast[512];
@@ -193,12 +228,34 @@ bool app_save_screenshot(App *a, const char *path);
 void app_save_screenshot_dialog(App *a);
 bool app_run_selftest(App *a, const char *screenshot_path);
 
-/* Board files store media by path (plus layout, sync, mute/loop and time), not
-   embedded data. Saves to path; returns false and leaves the board untouched
-   on I/O failure. */
+/* Board files store media by path (plus layout, sync, mute/loop and time),
+   not embedded data. Saves to path; returns false and leaves the board
+   untouched on I/O failure. */
 bool app_save_board(App *a, const char *path);
-void app_save_board_current(App *a);
-void app_save_board_dialog(App *a);
 bool app_load_board(App *a, const char *path);
+void app_board_label(const char *path, char *out, size_t outlen);
+bool app_board_path_equal(const char *a, const char *b);
+
+/* Boards live as .fafan files in the app's saves folder. The dropdown lists
+   them newest first, and a read refreshes the file's last-saved time. */
+void app_refresh_boards(App *a);
+bool app_open_latest_board(App *a);
+void app_save_board_current(App *a);
+void app_save_board_as_new(App *a);
+void app_new_board(App *a);
+
+/* Dropdown geometry shared by input hit testing and drawing. */
+void app_board_button_rect(const App *a, SDL_FRect *out);
+void app_board_menu_rect(const App *a, SDL_FRect *out);
+bool app_board_menu_row_rect(const App *a, int index, SDL_FRect *out);
+int app_board_menu_visible_rows(const App *a);
+void app_board_row_action_rects(const SDL_FRect *row, SDL_FRect *rename_btn,
+                                SDL_FRect *delete_btn);
+
+/* Rename / delete confirmation dialogs. */
+void app_board_dialog_rect(const App *a, SDL_FRect *out);
+void app_board_dialog_input_rect(const App *a, SDL_FRect *out);
+void app_board_dialog_ok_rect(const App *a, SDL_FRect *out);
+void app_board_dialog_cancel_rect(const App *a, SDL_FRect *out);
 
 #endif

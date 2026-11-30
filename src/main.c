@@ -98,7 +98,7 @@ int main(int argc, char *argv[])
     }
 
     SDL_SetHint(SDL_HINT_APP_NAME, "fafan");
-    /* The default driver picks Wayland on Wayland sessions and D3D on Windows.
+    /* The default driver picks Wayland on Wayland boards and D3D on Windows.
        Users can still override with SDL_VIDEODRIVER. */
 
     App app;
@@ -109,9 +109,17 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (file_count > 0) {
+    if (test_mode || screenshot) {
+        if (file_count > 0) {
+            app_add_paths(&app, files, file_count, (float)app.win_w * 0.5f,
+                          (float)app.win_h * 0.5f, false);
+        }
+    } else if (file_count > 0) {
+        app_new_board(&app);
         app_add_paths(&app, files, file_count, (float)app.win_w * 0.5f,
                       (float)app.win_h * 0.5f, false);
+    } else if (!app_open_latest_board(&app)) {
+        app_new_board(&app);
     }
     app_update(&app);
 

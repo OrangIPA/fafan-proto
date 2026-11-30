@@ -56,6 +56,10 @@ void fafan_path_dirname(const char *path, char *buf, size_t buflen);
 void fafan_path_join(const char *dir, const char *name, char *buf, size_t buflen);
 void fafan_path_absolute(const char *path, char *buf, size_t buflen);
 
+/* Updates the file's modification time to now. Used to mark a board as the
+   most recently used one when it is opened. */
+bool fafan_touch_file(const char *path);
+
 /* Pointer to the file name inside a path (never NULL). */
 const char *fafan_basename(const char *path);
 

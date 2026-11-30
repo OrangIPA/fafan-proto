@@ -31,10 +31,12 @@ to the same media time** for side-by-side comparison.
   badge at the top-right (click to mute). It stays visible when the hover HUD
   is hidden, and shows a crossed speaker instead of disappearing when there is
   no output device.
-- **Board files**: `Ctrl+S` saves a `.fafan` board that references media by
-  path (no embedded copies). Layout, zoom/pan, scale, z-order, loop/mute,
-  sync groups, current time and anchor are restored. Relative paths are used
-  when media lives beside the board.
+- **Boards**: the board is saved as a `.fafan` board in the app data
+  folder. A dropdown in the top bar switches between boards, sorted by their
+  last-saved time. Boards reference media by path (no embedded copies);
+  layout, zoom/pan, scale, z-order, loop/mute, sync groups, current time and
+  anchor are restored. Changes autosave, and the most recently used board
+  opens when the app starts without files.
 - **Animation-review scrub bar**: per-frame tick marks, current/total frame
   counter, and scrubbing that snaps to frame boundaries.
 - **Fast scrubbing**: decoded frames are cached per clip, drag-scrubbing shows
@@ -166,9 +168,10 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 | `0` | Zoom to 100% |
 | `[` / `]` | Send selection to back / bring to front |
 | `Ctrl` + `A` | Select all |
-| `Ctrl`/`Cmd` + `S` | Save board (asks for a path the first time) |
-| `Ctrl`/`Cmd` + `Shift` + `S` | Save board as |
-| `O` | Open media or a `.fafan` board |
+| `Ctrl`/`Cmd` + `S` | Save current board immediately |
+| `Ctrl`/`Cmd` + `Shift` + `S` | Save a copy as a new board |
+| `Ctrl`/`Cmd` + `N` | New empty board |
+| `O` | Open media files |
 | `F11` | Fullscreen |
 | `F12` | Save a BMP snapshot of the board |
 | `H` / `F1` | Toggle this help screen |
@@ -197,29 +200,44 @@ short clip reaches its end it holds its last frame while the rest of the group
 keeps playing. A looping clip loops on its own and does not rewind the whole
 group, so a short looping animatic cannot cut off a longer soundtrack.
 
-## Board files
+## Boards
 
-`Ctrl`/`Cmd` + `S` saves the current board as a small plain-text `.fafan` file;
-`Ctrl`/`Cmd` + `Shift` + `S` is Save As. Nothing is embedded: every item is a
-reference to the media file on disk. A board stores:
+Boards are small plain-text `.fafan` files kept in the app's `saves`
+folder:
+
+- Linux: `~/.local/share/com.alanbahana.fafan-proto/saves`
+- Windows: `%LOCALAPPDATA%\com.alanbahana.fafan-proto\saves`
+
+Boards are named `board 1`, `board 2`, ... by default. Changes autosave
+automatically; `Ctrl`/`Cmd` + `S` saves immediately. `Ctrl`/`Cmd` + `Shift` +
+`S` saves the current contents as a new board, and `Ctrl`/`Cmd` + `N` starts
+an empty board. The dropdown in the top bar switches boards and lists the most
+recently used one first.
+
+Each dropdown row has `Ren` and `Del` actions: rename opens a text field, and
+delete asks for confirmation before removing the file. Deleting the active
+board opens the most recent remaining board, or creates a new one when it was
+the last board. Opening a board updates its last-saved time, so the board you
+used last is also the one reopened on the next launch. If no boards exist at
+all, the app creates and uses `board 1` automatically.
+
+Nothing is embedded: every item is a reference to the media file on disk. A
+board stores:
 
 - media paths (relative to the board when possible, plus the absolute path),
 - canvas position, scale and stacking order,
 - per-clip loop and mute state, sync groups, current media time and the anchor,
 - the current zoom and pan.
 
-On load, the relative path is tried first, then the absolute path. This means a
-board and its clips can be moved together as a folder and still open. Missing
+On load, the relative path is tried first, then the absolute path. Missing
 files are skipped with a toast; they are not kept as placeholders, so re-saving
-a board after files disappear drops those references.
-
-`O` opens either media files or a `.fafan` board; a board can also be dropped
-onto the window. Opening a board replaces the current one.
+a board after files disappear drops those references. Board names come from
+the file names, so renaming a `.fafan` file renames its dropdown entry.
 
 ## Testing
 
 The binary has a self test that loads media, decodes, syncs, plays, seeks,
-steps, saves and reloads a board, and writes a screenshot:
+steps, saves and reloads a board file, and writes a screenshot:
 
 ```sh
 SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy ./build/fafan --test \
@@ -290,11 +308,11 @@ FAFAN_FONT=/usr/share/fonts/.../SomeFont.ttf scripts/make-samples.sh --with-time
 
 ```
 src/main.c    window, event loop, CLI
-src/app.c     canvas, selection, transport, sync groups, file/board I/O
+src/app.c     canvas, selection, transport, sync groups, boards, file I/O
 src/render.c  all drawing (items, HUD, help, drop overlay, grid)
 src/media.c   FFmpeg probe/decode, video + audio worker threads, audio streams
 src/font.c    5x7 bitmap font atlas (no SDL_ttf)
-src/util.c    paths, board path helpers, time formatting
+src/util.c    paths, file timestamps, time formatting
 ```
 
 - **One video decode thread per video.** The worker decodes ahead into a small
@@ -344,11 +362,11 @@ src/util.c    paths, board path helpers, time formatting
   preceding keyframe; the decoded-frame cache makes repeat passes instant, but
   there is no disk cache or intraframe transcode yet.
 - No undo or video trimming yet.
-- Opening a board replaces the current board; there is no unsaved-changes
-  prompt or autosave yet.
-- Board files reference media by path. Moving media outside the board's folder
-  leaves the absolute link in place, but if the absolute path is gone too the
-  item is skipped when opening the board.
+- Switching boards saves the current one first. Changes autosave automatically,
+  but there is no undo or unsaved-changes prompt.
+- Board files reference media by path. Moving media outside the board's
+  folder leaves the absolute link in place, but if the absolute path is gone
+  too the item is skipped when opening the board.
 - Audio-only files and subtitle tracks are ignored; a file must contain a video
   stream.
 - Video rotation metadata is not applied.

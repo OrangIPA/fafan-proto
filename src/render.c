@@ -551,6 +551,124 @@ static MediaItem *review_video(const App *a)
     return only;
 }
 
+static bool point_in_rect(float x, float y, const SDL_FRect *r)
+{
+    return x >= r->x && y >= r->y && x <= r->x + r->w && y <= r->y + r->h;
+}
+
+static void draw_board_action(App *a, SDL_FRect r, const char *label, SDL_Color color,
+                                bool hovered)
+{
+    fill_rect(a->renderer, r, hovered ? with_alpha(color, 55) : COL_CHIP);
+    stroke_rect(a->renderer, r, hovered ? color : with_alpha(color, 90), 1.0f);
+    float tw = (float)font_width(a->font_ui, label);
+    draw_text(a->renderer, a->font_ui, label, r.x + (r.w - tw) * 0.5f,
+              r.y + (r.h - 16.0f) * 0.5f, hovered ? color : with_alpha(color, 200));
+}
+
+static void render_board_ui(App *a)
+{
+    if (!a->board_dir[0]) {
+        return;
+    }
+    SDL_FRect button;
+    app_board_button_rect(a, &button);
+    if (button.w < 20.0f) {
+        return;
+    }
+
+    bool open = a->board_menu_open;
+    fill_rect(a->renderer, button, with_alpha(COL_TEXT, 16));
+    stroke_rect(a->renderer, button, open ? COL_ACCENT : with_alpha(COL_TEXT, 55), 1.0f);
+
+    char label[BOARD_NAME_CAP];
+    if (a->board_path[0]) {
+        app_board_label(a->board_path, label, sizeof(label));
+    } else {
+        fafan_strlcpy(label, "board", sizeof(label));
+    }
+    char shown[BOARD_NAME_CAP];
+    truncate_text(a->font_ui, label, button.w - 30.0f, shown, sizeof(shown));
+    draw_text(a->renderer, a->font_ui, shown, button.x + 8.0f, button.y + 5.0f, COL_TEXT);
+
+    SDL_Color chevron = open ? COL_ACCENT : COL_MUTED;
+    SDL_SetRenderDrawColor(a->renderer, chevron.r, chevron.g, chevron.b, chevron.a);
+    float cx = button.x + button.w - 15.0f;
+    float cy = button.y + 12.0f;
+    SDL_RenderLine(a->renderer, cx - 4.0f, cy, cx, cy + 4.0f);
+    SDL_RenderLine(a->renderer, cx, cy + 4.0f, cx + 4.0f, cy);
+
+    if (!open) {
+        return;
+    }
+
+    SDL_FRect menu;
+    app_board_menu_rect(a, &menu);
+    fill_rect(a->renderer, (SDL_FRect){menu.x + 4.0f, menu.y + 6.0f, menu.w, menu.h},
+              (SDL_Color){0, 0, 0, 80});
+    draw_panel(a->renderer, menu, (SDL_Color){24, 24, 30, 250}, COL_PANEL_BORDER);
+
+    SDL_FRect new_row = {menu.x + 6.0f, menu.y + BOARD_MENU_PAD, menu.w - 12.0f,
+                         BOARD_NEW_ROW_H};
+    bool new_hover = a->mouse_inside && point_in_rect(a->mouse_x, a->mouse_y, &new_row);
+    if (new_hover) {
+        fill_rect(a->renderer, new_row, with_alpha(COL_ACCENT, 30));
+    }
+    draw_text(a->renderer, a->font_ui, "+ New board", new_row.x + 8.0f,
+              new_row.y + 7.0f, COL_ACCENT);
+
+    float list_top = menu.y + BOARD_MENU_PAD + BOARD_NEW_ROW_H;
+    fill_rect(a->renderer, (SDL_FRect){menu.x + 6.0f, list_top, menu.w - 12.0f, 1.0f},
+              COL_PANEL_BORDER);
+    list_top += 1.0f;
+
+    int rows = app_board_menu_visible_rows(a);
+    for (int i = a->board_menu_scroll; i < a->board_count && i < a->board_menu_scroll + rows;
+         i++) {
+        SDL_FRect row;
+        if (!app_board_menu_row_rect(a, i, &row)) {
+            continue;
+        }
+        bool current = a->board_path[0] &&
+                       app_board_path_equal(a->boards[i].path, a->board_path);
+        bool hovered = a->mouse_inside && point_in_rect(a->mouse_x, a->mouse_y, &row);
+        if (current) {
+            fill_rect(a->renderer, row, with_alpha(COL_ACCENT, 26));
+            fill_rect(a->renderer, (SDL_FRect){row.x, row.y, 3.0f, row.h}, COL_ACCENT);
+        } else if (hovered) {
+            fill_rect(a->renderer, row, with_alpha(COL_TEXT, 12));
+        }
+        SDL_FRect rename_btn, delete_btn;
+        app_board_row_action_rects(&row, &rename_btn, &delete_btn);
+        float name_w = rename_btn.x - row.x - 8.0f;
+        if (name_w > 0.0f) {
+            char name[BOARD_NAME_CAP];
+            truncate_text(a->font_ui, a->boards[i].name, name_w, name, sizeof(name));
+            draw_text(a->renderer, a->font_ui, name, row.x + 10.0f, row.y + 4.0f,
+                      current ? COL_ACCENT : COL_TEXT);
+        }
+        bool rename_hovered = a->mouse_inside &&
+                              point_in_rect(a->mouse_x, a->mouse_y, &rename_btn);
+        bool delete_hovered = a->mouse_inside &&
+                              point_in_rect(a->mouse_x, a->mouse_y, &delete_btn);
+        draw_board_action(a, rename_btn, "Ren", COL_ACCENT, rename_hovered);
+        draw_board_action(a, delete_btn, "Del", COL_ERROR, delete_hovered);
+    }
+
+    if (rows > 0 && a->board_count > rows) {
+        float track_x = menu.x + menu.w - 5.0f;
+        float track_h = (float)rows * BOARD_MENU_ROW_H;
+        fill_rect(a->renderer, (SDL_FRect){track_x, list_top, 2.0f, track_h},
+                  with_alpha(COL_TEXT, 28));
+        float thumb_h = track_h * (float)rows / (float)a->board_count;
+        int max_scroll = a->board_count - rows;
+        float t = max_scroll > 0 ? (float)a->board_menu_scroll / (float)max_scroll : 0.0f;
+        fill_rect(a->renderer,
+                  (SDL_FRect){track_x, list_top + (track_h - thumb_h) * t, 2.0f, thumb_h},
+                  with_alpha(COL_ACCENT, 190));
+    }
+}
+
 static void render_bars(App *a)
 {
     SDL_FRect top = {0, 0, (float)a->win_w, 44.0f};
@@ -562,6 +680,10 @@ static void render_bars(App *a)
     draw_text(a->renderer, a->font_big, "fafan", 38.0f, 10.0f, COL_TEXT);
     draw_text(a->renderer, a->font_ui, "reference board", 38.0f + 5.0f * 18.0f + 12.0f,
               15.0f, COL_DIM);
+
+    SDL_FRect board_button;
+    app_board_button_rect(a, &board_button);
+    float right_text_w = (float)a->win_w - 16.0f - (board_button.x + board_button.w + 20.0f);
 
     char right[512];
     if (a->hover) {
@@ -606,10 +728,12 @@ static void render_bars(App *a)
                          m->src_h);
         }
         fafan_ascii_sanitize(right);
-        char trunc[512];
-        truncate_text(a->font_ui, right, (float)a->win_w - 400.0f, trunc, sizeof(trunc));
-        draw_text_right(a->renderer, a->font_ui, trunc, (float)a->win_w - 16.0f, 15.0f,
-                        COL_MUTED);
+        if (right_text_w >= 40.0f) {
+            char trunc[512];
+            truncate_text(a->font_ui, right, right_text_w, trunc, sizeof(trunc));
+            draw_text_right(a->renderer, a->font_ui, trunc, (float)a->win_w - 16.0f, 15.0f,
+                            COL_MUTED);
+        }
     } else {
         int sel = app_selected_count(a);
         if (sel > 0) {
@@ -619,8 +743,12 @@ static void render_bars(App *a)
             SDL_snprintf(right, sizeof(right), "%d item%s", a->item_count,
                          a->item_count == 1 ? "" : "s");
         }
-        draw_text_right(a->renderer, a->font_ui, right, (float)a->win_w - 16.0f, 15.0f,
-                        COL_MUTED);
+        if (right_text_w >= 40.0f) {
+            char trunc[512];
+            truncate_text(a->font_ui, right, right_text_w, trunc, sizeof(trunc));
+            draw_text_right(a->renderer, a->font_ui, trunc, (float)a->win_w - 16.0f, 15.0f,
+                            COL_MUTED);
+        }
     }
 
     SDL_FRect bottom = {0, (float)a->win_h - 30.0f, (float)a->win_w, 30.0f};
@@ -786,9 +914,11 @@ static void render_help(App *a)
     y += lh;
     help_line2(a, col1, y, "ctrl + S", "save board", key_off);
     y += lh;
-    help_line2(a, col1, y, "ctrl+shift+S", "save board as", key_off);
+    help_line2(a, col1, y, "ctrl+shift+S", "save as new board", key_off);
     y += lh;
-    help_line2(a, col1, y, "O", "open media / board", key_off);
+    help_line2(a, col1, y, "ctrl + N", "new empty board", key_off);
+    y += lh;
+    help_line2(a, col1, y, "O", "open media files", key_off);
     y += lh;
     help_line2(a, col1, y, "F11 / F12", "fullscreen / snapshot", key_off);
     y += lh;
@@ -851,6 +981,88 @@ static void render_help(App *a)
               panel.y + panel.h - 42.0f, COL_DIM);
 }
 
+static void draw_dialog_button(App *a, SDL_FRect r, const char *label, SDL_Color color,
+                               bool filled, bool hovered)
+{
+    fill_rect(a->renderer, r, filled ? with_alpha(color, hovered ? 80 : 50) : COL_CHIP);
+    stroke_rect(a->renderer, r, hovered ? color : with_alpha(color, filled ? 220 : 100),
+                1.0f);
+    float tw = (float)font_width(a->font_ui, label);
+    draw_text(a->renderer, a->font_ui, label, r.x + (r.w - tw) * 0.5f,
+              r.y + (r.h - 16.0f) * 0.5f, filled ? color : COL_MUTED);
+}
+
+static void render_board_dialogs(App *a)
+{
+    if (!a->board_rename_active && !a->board_delete_active) {
+        return;
+    }
+
+    fill_rect(a->renderer, (SDL_FRect){0, 0, (float)a->win_w, (float)a->win_h},
+              (SDL_Color){0, 0, 0, 170});
+
+    SDL_FRect dialog;
+    app_board_dialog_rect(a, &dialog);
+    fill_rect(a->renderer, (SDL_FRect){dialog.x + 5.0f, dialog.y + 7.0f, dialog.w,
+                                       dialog.h},
+              (SDL_Color){0, 0, 0, 100});
+    draw_panel(a->renderer, dialog, (SDL_Color){22, 22, 28, 252}, COL_PANEL_BORDER);
+
+    const char *title = a->board_rename_active ? "Rename board" : "Delete board";
+    draw_text(a->renderer, a->font_big, title, dialog.x + 20.0f, dialog.y + 14.0f,
+              a->board_delete_active ? COL_ERROR : COL_ACCENT);
+
+    if (a->board_rename_active) {
+        draw_text(a->renderer, a->font_ui, "Board name", dialog.x + 20.0f,
+                  dialog.y + 50.0f, COL_MUTED);
+
+        SDL_FRect input;
+        app_board_dialog_input_rect(a, &input);
+        fill_rect(a->renderer, input, (SDL_Color){17, 17, 21, 255});
+        stroke_rect(a->renderer, input, COL_ACCENT, 1.0f);
+        draw_text(a->renderer, a->font_ui, a->rename_text, input.x + 8.0f,
+                  input.y + (input.h - 16.0f) * 0.5f, COL_TEXT);
+
+        float caret_x = input.x + 8.0f + (float)a->rename_cursor * (float)a->font_ui->cell_w;
+        float caret_max = input.x + input.w - 8.0f;
+        if (caret_x > caret_max) {
+            caret_x = caret_max;
+        }
+        if (caret_x < input.x + 8.0f) {
+            caret_x = input.x + 8.0f;
+        }
+        SDL_SetRenderDrawColor(a->renderer, COL_ACCENT.r, COL_ACCENT.g, COL_ACCENT.b,
+                               COL_ACCENT.a);
+        SDL_RenderLine(a->renderer, caret_x, input.y + 7.0f, caret_x,
+                       input.y + input.h - 7.0f);
+
+        draw_text(a->renderer, a->font_small, "Enter saves   Esc cancels",
+                  dialog.x + 20.0f, dialog.y + 116.0f, COL_DIM);
+    } else {
+        char label[BOARD_NAME_CAP];
+        app_board_label(a->board_dialog_path, label, sizeof(label));
+        char msg[BOARD_NAME_CAP + 32];
+        SDL_snprintf(msg, sizeof(msg), "Delete \"%s\"?", label);
+        char shown[BOARD_NAME_CAP + 32];
+        truncate_text(a->font_ui, msg, dialog.w - 40.0f, shown, sizeof(shown));
+        draw_text(a->renderer, a->font_ui, shown, dialog.x + 20.0f, dialog.y + 76.0f,
+                  COL_TEXT);
+        draw_text(a->renderer, a->font_ui, "This cannot be undone.", dialog.x + 20.0f,
+                  dialog.y + 106.0f, COL_MUTED);
+    }
+
+    SDL_FRect ok, cancel;
+    app_board_dialog_ok_rect(a, &ok);
+    app_board_dialog_cancel_rect(a, &cancel);
+    bool ok_hovered = a->mouse_inside && point_in_rect(a->mouse_x, a->mouse_y, &ok);
+    bool cancel_hovered = a->mouse_inside &&
+                          point_in_rect(a->mouse_x, a->mouse_y, &cancel);
+    draw_dialog_button(a, cancel, "Cancel", COL_MUTED, false, cancel_hovered);
+    draw_dialog_button(a, ok, a->board_rename_active ? "Save" : "Delete",
+                       a->board_rename_active ? COL_ACCENT : COL_ERROR, true,
+                       ok_hovered);
+}
+
 void app_render(App *a)
 {
     SDL_SetRenderDrawColor(a->renderer, COL_BG.r, COL_BG.g, COL_BG.b, 255);
@@ -872,8 +1084,10 @@ void app_render(App *a)
     render_marquee(a);
     render_drop_overlay(a);
     render_bars(a);
-    render_toast(a);
+    render_board_ui(a);
     render_help(a);
+    render_board_dialogs(a);
+    render_toast(a);
 
     if (a->screenshot_pending) {
         a->screenshot_pending = false;

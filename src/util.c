@@ -1,9 +1,26 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "util.h"
 
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 static const char *const kMediaExtensions[] = {
     "mp4",  "m4v",  "mkv",  "webm", "mov",  "avi",  "mpg", "mpeg", "m2ts",
@@ -127,6 +144,40 @@ void fafan_path_absolute(const char *path, char *buf, size_t buflen)
     }
     fafan_path_join(cwd, path, buf, buflen);
     SDL_free(cwd);
+}
+
+bool fafan_touch_file(const char *path)
+{
+    if (!path || !path[0]) {
+        return false;
+    }
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) {
+        return false;
+    }
+    wchar_t *wpath = (wchar_t *)SDL_malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wpath) {
+        return false;
+    }
+    bool ok = false;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen) == wlen) {
+        HANDLE handle = CreateFileW(
+            wpath, FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (handle != INVALID_HANDLE_VALUE) {
+            FILETIME now;
+            GetSystemTimeAsFileTime(&now);
+            ok = SetFileTime(handle, NULL, NULL, &now) != 0;
+            CloseHandle(handle);
+        }
+    }
+    SDL_free(wpath);
+    return ok;
+#else
+    return utimensat(AT_FDCWD, path, NULL, 0) == 0;
+#endif
 }
 
 const char *fafan_basename(const char *path)
