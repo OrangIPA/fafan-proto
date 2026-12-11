@@ -164,7 +164,39 @@ static void app_pause_scrub_group(App *a, MediaItem *item)
     }
 }
 
-static void app_begin_scrub(App *a, MediaItem *item, float mx)
+/* Body scrubbing is relative: the same mouse distance steps the same number
+   of frames regardless of clip length. The scrub bar keeps its absolute
+   progress-bar behavior. */
+
+static double app_scrub_target_from_drag(const App *a, MediaItem *item, float mx)
+{
+    float dx = mx - a->scrub_start_mx;
+    int frames = app_frame_count(item);
+    if (frames > 0 && item->fps > 0.01) {
+        int base = app_frame_index_at(item, a->scrub_start_time);
+        int delta = (int)(dx / SCRUB_PIXELS_PER_FRAME);
+        int frame = base + delta;
+        if (frame < 0) {
+            frame = 0;
+        } else if (frame >= frames) {
+            frame = frames - 1;
+        }
+        return app_frame_time(item, frame);
+    }
+    double fps = item->fps > 0.01 ? item->fps : 30.0;
+    double target = a->scrub_start_time +
+                    (double)(dx / SCRUB_PIXELS_PER_FRAME) / fps;
+    if (target < 0.0) {
+        target = 0.0;
+    } else if (item->duration > 0.0 && target > item->duration) {
+        target = item->duration;
+    }
+    return target;
+}
+
+/* A press on the scrub bar seeks immediately. A press inside the video body
+   waits until the mouse actually moves, so a plain click still only selects. */
+static void app_begin_scrub(App *a, MediaItem *item, float mx, bool seek_now)
 {
     a->drag = DRAG_SCRUB;
     a->drag_item = item;
@@ -173,6 +205,14 @@ static void app_begin_scrub(App *a, MediaItem *item, float mx)
     a->drag_last_mx = mx;
     a->drag_last_my = a->mouse_y;
     a->drag_moved = false;
+    a->scrub_last_request_ns = seek_now ? SDL_GetTicksNS() : 0;
+    a->scrub_start_time = item->time;
+    a->scrub_start_mx = mx;
+    if (!seek_now) {
+        a->scrub_target = item->time;
+        a->scrub_exact_sent = true;
+        return;
+    }
     app_pause_scrub_group(a, item);
     SDL_FRect r;
     app_item_screen_rect(a, item, &r);
@@ -180,7 +220,6 @@ static void app_begin_scrub(App *a, MediaItem *item, float mx)
     frac = fafan_clampf(frac, 0.0f, 1.0f);
     double target = app_scrub_target(item, frac);
     a->scrub_target = target;
-    a->scrub_last_request_ns = SDL_GetTicksNS();
     a->scrub_exact_sent = false;
     app_seek_group_to(a, item, target, true);
 }
@@ -488,11 +527,29 @@ void app_handle_event(App *a, const SDL_Event *event)
             }
             app_apply_marquee(a);
         } else if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video) {
-            SDL_FRect r;
-            app_item_screen_rect(a, a->drag_item, &r);
-            float frac = r.w > 0.0f ? (mx - r.x) / r.w : 0.0f;
-            frac = fafan_clampf(frac, 0.0f, 1.0f);
-            double target = app_scrub_target(a->drag_item, frac);
+            if (!a->drag_moved && !a->scrub_from_bar) {
+                if (fabsf(mx - a->drag_mx) <= 2.0f &&
+                    fabsf(my - a->drag_my) <= 2.0f) {
+                    break;
+                }
+                app_pause_scrub_group(a, a->drag_item);
+                a->scrub_start_time = a->drag_item->tex_ready
+                                          ? a->drag_item->shown_time
+                                          : a->drag_item->time;
+                a->scrub_start_mx = a->drag_mx;
+                a->scrub_exact_sent = false;
+                a->scrub_last_request_ns = 0;
+            }
+            double target;
+            if (a->scrub_from_bar) {
+                SDL_FRect r;
+                app_item_screen_rect(a, a->drag_item, &r);
+                float frac = r.w > 0.0f ? (mx - r.x) / r.w : 0.0f;
+                frac = fafan_clampf(frac, 0.0f, 1.0f);
+                target = app_scrub_target(a->drag_item, frac);
+            } else {
+                target = app_scrub_target_from_drag(a, a->drag_item, mx);
+            }
             double previous = a->scrub_target;
             a->scrub_target = target;
             uint64_t now = SDL_GetTicksNS();
@@ -500,7 +557,11 @@ void app_handle_event(App *a, const SDL_Event *event)
             bool big_jump = fabs(target - previous) >= 0.2;
             if (moved_frames &&
                 (big_jump || now - a->scrub_last_request_ns >= 16 * SDL_NS_PER_MS)) {
-                app_seek_group_to(a, a->drag_item, target, true);
+                if (a->scrub_from_bar) {
+                    app_seek_group_to(a, a->drag_item, target, true);
+                } else {
+                    app_seek_group_to_frame(a, a->drag_item, target);
+                }
                 a->scrub_last_request_ns = now;
                 a->scrub_exact_sent = false;
             }
@@ -525,6 +586,8 @@ void app_handle_event(App *a, const SDL_Event *event)
             break;
         }
         if (event->button.button == SDL_BUTTON_LEFT) {
+            a->shift_click_item = NULL;
+            a->scrub_from_bar = false;
             SDL_FRect board_button;
             app_board_button_rect(a, &board_button);
             if (a->board_menu_open) {
@@ -586,7 +649,8 @@ void app_handle_event(App *a, const SDL_Event *event)
                             hit->selected = true;
                         }
                         a->anchor = hit;
-                        app_begin_scrub(a, hit, mx);
+                        app_begin_scrub(a, hit, mx, true);
+                        a->scrub_from_bar = true;
                         break;
                     }
                 }
@@ -615,23 +679,34 @@ void app_handle_event(App *a, const SDL_Event *event)
                     break;
                 }
                 if (shift) {
-                    app_toggle_selection(a, hit);
+                    /* Shift-drag moves the selection. Defer the shift-click
+                       toggle so dragging an already selected item doesn't
+                       deselect it before the move starts. */
+                    a->shift_click_item = hit;
+                    a->shift_click_was_selected = hit->selected;
                     if (!hit->selected) {
-                        break;
+                        hit->selected = true;
                     }
-                } else if (!hit->selected) {
-                    app_clear_selection(a);
-                    hit->selected = true;
-                }
-                a->anchor = hit;
-                app_begin_move(a, hit, mx, my);
-            } else {
-                if (SDL_GetModState() & SDL_KMOD_SHIFT) {
-                    app_begin_marquee(a, mx, my, true);
+                    a->anchor = hit;
+                    app_begin_move(a, hit, mx, my);
                 } else {
-                    app_clear_selection(a);
-                    app_begin_pan(a, mx, my);
+                    if (!hit->selected) {
+                        app_clear_selection(a);
+                        hit->selected = true;
+                    }
+                    a->anchor = hit;
+                    if (hit->is_video) {
+                        app_begin_scrub(a, hit, mx, false);
+                    } else {
+                        app_begin_move(a, hit, mx, my);
+                    }
                 }
+            } else {
+                bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                if (!shift) {
+                    app_clear_selection(a);
+                }
+                app_begin_marquee(a, mx, my, shift);
             }
         } else if (event->button.button == SDL_BUTTON_MIDDLE ||
                    event->button.button == SDL_BUTTON_RIGHT) {
@@ -646,18 +721,31 @@ void app_handle_event(App *a, const SDL_Event *event)
             if (a->drag == DRAG_MARQUEE) {
                 app_apply_marquee(a);
             } else if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video) {
-                SDL_FRect r;
-                app_item_screen_rect(a, a->drag_item, &r);
-                float frac = r.w > 0.0f ? (event->button.x - r.x) / r.w : 0.0f;
-                frac = fafan_clampf(frac, 0.0f, 1.0f);
-                double target = app_scrub_target(a->drag_item, frac);
-                a->scrub_target = target;
-                app_seek_group_to(a, a->drag_item, target, false);
-                a->scrub_exact_sent = true;
+                if (a->drag_moved || a->scrub_from_bar) {
+                    double target;
+                    if (a->scrub_from_bar) {
+                        SDL_FRect r;
+                        app_item_screen_rect(a, a->drag_item, &r);
+                        float frac = r.w > 0.0f ? (event->button.x - r.x) / r.w : 0.0f;
+                        frac = fafan_clampf(frac, 0.0f, 1.0f);
+                        target = app_scrub_target(a->drag_item, frac);
+                    } else {
+                        target = app_scrub_target_from_drag(a, a->drag_item,
+                                                            event->button.x);
+                    }
+                    a->scrub_target = target;
+                    app_seek_group_to(a, a->drag_item, target, false);
+                }
+            } else if (a->drag == DRAG_MOVE && !a->drag_moved &&
+                       a->shift_click_item && a->shift_click_was_selected) {
+                app_toggle_selection(a, a->shift_click_item);
             }
             a->drag = DRAG_NONE;
             a->drag_item = NULL;
             a->drag_moved = false;
+            a->shift_click_item = NULL;
+            a->scrub_from_bar = false;
+            a->scrub_exact_sent = true;
         }
         break;
     case SDL_EVENT_MOUSE_WHEEL: {

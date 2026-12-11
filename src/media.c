@@ -413,7 +413,8 @@ void media_pump(MediaItem *m)
     media_pool_release(d, chosen_frame);
 }
 
-static void request_seek(MediaItem *m, double seconds, bool preview)
+static void request_seek(MediaItem *m, double seconds, bool preview,
+                         bool skip_before)
 {
     if (!m || !m->dec) {
         return;
@@ -425,6 +426,7 @@ static void request_seek(MediaItem *m, double seconds, bool preview)
     SDL_LockMutex(d->mu);
     d->seek_target = seconds;
     d->seek_preview = preview;
+    d->seek_skip_before = skip_before;
     d->seek_gen++;
     d->clock = seconds;
     SDL_UnlockMutex(d->mu);
@@ -435,12 +437,17 @@ static void request_seek(MediaItem *m, double seconds, bool preview)
 
 void media_request_seek(MediaItem *m, double seconds)
 {
-    request_seek(m, seconds, false);
+    request_seek(m, seconds, false, false);
 }
 
 void media_request_seek_preview(MediaItem *m, double seconds)
 {
-    request_seek(m, seconds, true);
+    request_seek(m, seconds, true, false);
+}
+
+void media_request_seek_frame(MediaItem *m, double seconds)
+{
+    request_seek(m, seconds, true, true);
 }
 
 void media_playback_changed(MediaItem *m, bool playing)

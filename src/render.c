@@ -910,15 +910,17 @@ static void render_help(App *a)
 
     draw_text(a->renderer, a->font_ui, "MOUSE", col1, y, COL_ACCENT);
     y += lh + 2.0f;
-    help_line2(a, col1, y, "drag empty", "pan board", key_off);
+    help_line2(a, col1, y, "drag empty", "box select", key_off);
     y += lh;
-    help_line2(a, col1, y, "drag item", "move selection", key_off);
+    help_line2(a, col1, y, "drag video", "scrub frames", key_off);
+    y += lh;
+    help_line2(a, col1, y, "shift + drag", "move selection", key_off);
+    y += lh;
+    help_line2(a, col1, y, "drag image", "move selection", key_off);
     y += lh;
     help_line2(a, col1, y, "middle / right", "pan board", key_off);
     y += lh;
     help_line2(a, col1, y, "scroll", "zoom at cursor", key_off);
-    y += lh;
-    help_line2(a, col1, y, "shift + drag", "box select", key_off);
     y += lh;
     help_line2(a, col1, y, "ctrl + scroll", "resize item", key_off);
     y += lh;

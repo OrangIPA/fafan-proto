@@ -25,6 +25,8 @@ void app_clear_board(App *a)
     a->drag_item = NULL;
     a->drag = DRAG_NONE;
     a->drag_moved = false;
+    a->shift_click_item = NULL;
+    a->scrub_from_bar = false;
     a->next_group_id = 1;
     a->board_path[0] = '\0';
     a->autosave_signature = app_board_signature(a);
@@ -446,6 +448,8 @@ bool app_load_board(App *a, const char *path)
     a->hover = NULL;
     a->drag = DRAG_NONE;
     a->drag_item = NULL;
+    a->shift_click_item = NULL;
+    a->scrub_from_bar = false;
 
     if (have_view && fafan_isfinite(view_zoom) && fafan_isfinite(view_pan_x) &&
         fafan_isfinite(view_pan_y)) {

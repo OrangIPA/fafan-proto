@@ -36,6 +36,7 @@ int app_collect_group_targets(App *a, MediaItem *item, MediaItem **out, int cap)
 void app_prune_groups(App *a);
 void app_set_targets_playing(App *a, MediaItem **targets, int n, bool playing);
 void app_seek_group_to(App *a, MediaItem *item, double target, bool preview);
+void app_seek_group_to_frame(App *a, MediaItem *item, double target);
 void app_update_clocks(App *a);
 
 /* Board storage. */

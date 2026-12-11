@@ -152,10 +152,79 @@ static bool test_mouse(App *a, MediaItem *item)
         }
     }
 
-    /* Drag the item a little. */
-    float old_x = item->x;
     float cx = r.x + r.w * 0.5f;
     float cy = r.y + r.h * 0.35f;
+
+    /* A plain click selects without scrubbing. */
+    double clicked_time = item->time;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
+    e.button.clicks = 1;
+    e.button.x = cx;
+    e.button.y = cy;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = cx;
+    e.button.y = cy;
+    app_handle_event(a, &e);
+    test_frame(a, 0);
+    if (fabs(item->time - clicked_time) > 1e-9) {
+        return false;
+    }
+
+    /* Plain left drag inside a video scrubs by mouse distance. Five frames of
+       movement must advance five frames, not cover a fraction of the clip. */
+    item->time = 0.0;
+    item->tick_ns = SDL_GetTicksNS();
+    media_request_seek(item, 0.0);
+    for (int i = 0; i < 40 && fabs(item->shown_time) > 0.05; i++) {
+        test_frame(a, 10);
+    }
+    double old_time = item->time;
+    float scrub_start = cx;
+    float scrub_end = cx + SCRUB_PIXELS_PER_FRAME * 5.0f;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
+    e.button.clicks = 1;
+    e.button.x = scrub_start;
+    e.button.y = cy;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.x = scrub_end;
+    e.motion.y = cy;
+    e.motion.xrel = scrub_end - scrub_start;
+    e.motion.state = SDL_BUTTON_LMASK;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = scrub_end;
+    e.button.y = cy;
+    app_handle_event(a, &e);
+    test_frame(a, 0);
+    if (item->time <= old_time + 0.01) {
+        return false;
+    }
+    int frame_count = app_frame_count(item);
+    int expected_frames = 5;
+    if (frame_count > 1 && expected_frames >= frame_count) {
+        expected_frames = frame_count - 1;
+    }
+    if (frame_count > 1 &&
+        app_frame_index_at(item, item->time) != expected_frames) {
+        return false;
+    }
+
+    /* Shift + drag moves the item. */
+    float old_x = item->x;
+    SDL_SetModState(SDL_KMOD_SHIFT);
     SDL_zero(e);
     e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
     e.button.button = SDL_BUTTON_LEFT;
@@ -177,6 +246,7 @@ static bool test_mouse(App *a, MediaItem *item)
     e.button.x = cx + 70.0f;
     e.button.y = cy;
     app_handle_event(a, &e);
+    SDL_SetModState(SDL_KMOD_NONE);
     test_frame(a, 0);
     if (item->x <= old_x + 0.1f) {
         return false;

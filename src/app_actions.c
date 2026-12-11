@@ -149,7 +149,13 @@ void app_set_playback(App *a, bool playing)
     SDL_free(targets);
 }
 
-void app_seek_group_to(App *a, MediaItem *item, double target, bool preview)
+enum {
+    SEEK_MODE_EXACT,
+    SEEK_MODE_PREVIEW,
+    SEEK_MODE_FRAME,
+};
+
+static void app_seek_group_to_mode(App *a, MediaItem *item, double target, int mode)
 {
     MediaItem **targets = (MediaItem **)SDL_malloc((size_t)a->item_count * sizeof(MediaItem *));
     if (!targets) {
@@ -167,13 +173,26 @@ void app_seek_group_to(App *a, MediaItem *item, double target, bool preview)
         }
         m->time = t;
         m->tick_ns = a->now_ns;
-        if (preview) {
+        if (mode == SEEK_MODE_FRAME) {
+            media_request_seek_frame(m, t);
+        } else if (mode == SEEK_MODE_PREVIEW) {
             media_request_seek_preview(m, t);
         } else {
             media_request_seek(m, t);
         }
     }
     SDL_free(targets);
+}
+
+void app_seek_group_to(App *a, MediaItem *item, double target, bool preview)
+{
+    app_seek_group_to_mode(a, item, target,
+                           preview ? SEEK_MODE_PREVIEW : SEEK_MODE_EXACT);
+}
+
+void app_seek_group_to_frame(App *a, MediaItem *item, double target)
+{
+    app_seek_group_to_mode(a, item, target, SEEK_MODE_FRAME);
 }
 
 void app_seek_selected(App *a, double seconds)

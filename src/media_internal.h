@@ -30,13 +30,9 @@
 #define CACHE_DEFAULT_MB 96
 #define CACHE_MAX_MB 4096
 
-/* While dragging the scrub bar we decode at most this long per request so the
-   worker stays responsive to newer cursor positions. */
+/* While scrubbing we decode at most this long per request so the worker stays
+   responsive to newer cursor positions. */
 #define PREVIEW_DECODE_MS 24
-
-/* A cached preview may be shown when it is within this many seconds of the
-   requested time. Exact seeks use a much tighter (half-frame) tolerance. */
-#define PREVIEW_CACHE_TOLERANCE 0.75
 
 /* If the requested time is just ahead of the decoder, keep decoding forward
    instead of seeking back to a keyframe. */
@@ -53,6 +49,7 @@ struct MediaDecoder {
     uint64_t seek_gen;
     double seek_target;
     bool seek_preview;
+    bool seek_skip_before;
     double clock;
     bool playing;
     SDL_AudioStream *astream;

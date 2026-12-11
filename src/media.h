@@ -79,6 +79,10 @@ void media_request_seek(MediaItem *item, double seconds);
    ends to land exactly. Does not change item->time. */
 void media_request_seek_preview(MediaItem *item, double seconds);
 
+/* Like media_request_seek_preview, but skips decoded frames before the target
+   so frame-by-frame scrubbing never flashes frames behind the playhead. */
+void media_request_seek_frame(MediaItem *item, double seconds);
+
 /* Call after changing item->playing. Flushes audio; on play, re-seeks to time. */
 void media_playback_changed(MediaItem *item, bool playing);
 

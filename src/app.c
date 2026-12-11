@@ -384,7 +384,7 @@ void app_update(App *a)
         a->drop_active = false;
     }
 
-    /* While the pointer rests on the scrub bar, stop showing the preview and
+    /* While the pointer rests during a scrub, stop showing the preview and
        land on the exact frame under the cursor. Motion starts a new preview
        round, so dragging stays cheap while holding still becomes exact. */
     if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video &&
@@ -429,20 +429,17 @@ void app_update(App *a)
     }
 
     SDL_Cursor *want = a->cursor_default;
+    bool shift_held = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
     if (over_dialog || over_board) {
         want = a->cursor_hand;
-    } else if (a->drag == DRAG_PAN) {
+    } else if (a->drag == DRAG_PAN || a->drag == DRAG_MOVE) {
         want = a->cursor_move;
+    } else if (a->drag == DRAG_SCRUB) {
+        want = a->cursor_hand;
     } else if (a->hover && a->hover->is_video) {
-        SDL_FRect play, mute, loop, bar;
-        app_item_hud_rects(a, a->hover, &play, &mute, &loop, &bar);
-        SDL_FRect bar_hit = {bar.x - 2.0f, bar.y - 4.0f, bar.w + 4.0f, bar.h + 8.0f};
-        if ((play.w > 0.0f && app_point_in_rect(a->mouse_x, a->mouse_y, &play)) ||
-            (mute.w > 0.0f && app_point_in_rect(a->mouse_x, a->mouse_y, &mute)) ||
-            (loop.w > 0.0f && app_point_in_rect(a->mouse_x, a->mouse_y, &loop)) ||
-            (bar.w > 0.0f && app_point_in_rect(a->mouse_x, a->mouse_y, &bar_hit))) {
-            want = a->cursor_hand;
-        }
+        want = shift_held ? a->cursor_move : a->cursor_hand;
+    } else if (a->hover) {
+        want = a->cursor_move;
     }
     if (want && want != a->active_cursor) {
         SDL_SetCursor(want);

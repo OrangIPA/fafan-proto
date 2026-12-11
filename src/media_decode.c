@@ -461,7 +461,7 @@ static bool setup_decoders(MediaDecoder *d)
     return true;
 }
 
-static void do_seek(MediaDecoder *d, double target, bool preview)
+static void do_seek(MediaDecoder *d, double target, bool preview, bool skip_before)
 {
     if (target < 0.0) {
         target = 0.0;
@@ -479,11 +479,11 @@ static void do_seek(MediaDecoder *d, double target, bool preview)
     d->seek_target = target;
     SDL_UnlockMutex(d->mu);
     double half_frame = 0.5 / (d->fps > 0.0 ? d->fps : 30.0);
-    /* A preview wants the frames along the way to the target: they are the
-       feedback the scrub bar shows while the decoder catches up. An exact
-       seek only needs the target frame, so it can skip scaling the frames
-       before it. */
-    d->drop_until = preview ? 0.0 : target - half_frame;
+    /* A normal preview wants the frames along the way to the target: they are
+       the feedback the scrub bar shows while the decoder catches up. A frame
+       scrub (or an exact seek) skips those pre-target frames so the picture
+       does not jump backwards first. */
+    d->drop_until = (!preview || skip_before) ? target - half_frame : 0.0;
     if (d->drop_until < 0.0) {
         d->drop_until = 0.0;
     }
@@ -496,11 +496,13 @@ static void handle_seek_request(MediaDecoder *d, uint64_t gen)
 {
     double target;
     bool preview;
+    bool skip_before;
     bool playing;
 
     SDL_LockMutex(d->mu);
     target = d->seek_target;
     preview = d->seek_preview;
+    skip_before = d->seek_skip_before;
     playing = d->playing;
     SDL_UnlockMutex(d->mu);
 
@@ -519,9 +521,8 @@ static void handle_seek_request(MediaDecoder *d, uint64_t gen)
        demuxing. Playback needs the decoder positioned at the seek point, so
        it always does a real seek. */
     if (!playing) {
-        double tolerance = preview ? PREVIEW_CACHE_TOLERANCE : half_frame;
         double hit_pts = 0.0;
-        if (enqueue_cached(d, target, tolerance, &hit_pts)) {
+        if (enqueue_cached(d, target, half_frame, &hit_pts)) {
             d->handled_gen = gen;
             d->seek_satisfied = true;
             d->preview_deadline_ns = 0;
@@ -533,7 +534,7 @@ static void handle_seek_request(MediaDecoder *d, uint64_t gen)
        close. This avoids re-decoding the same GOP for every mouse event. */
     if (!d->eof && d->last_vpts >= 0.0 && target > d->last_vpts + 0.0005 &&
         target - d->last_vpts <= SEEK_CONTINUE_WINDOW) {
-        d->drop_until = preview ? 0.0 : target - half_frame;
+        d->drop_until = (!preview || skip_before) ? target - half_frame : 0.0;
         if (d->drop_until < 0.0) {
             d->drop_until = 0.0;
         }
@@ -544,7 +545,7 @@ static void handle_seek_request(MediaDecoder *d, uint64_t gen)
         return;
     }
 
-    do_seek(d, target, preview);
+    do_seek(d, target, preview, skip_before);
     d->handled_gen = gen;
     d->seek_satisfied = false;
     d->preview_deadline_ns =

@@ -22,6 +22,9 @@ typedef enum DragMode {
 #define HUD_BAR_H 12.0f
 #define HUD_COMPACT_BAR_H 6.0f
 
+/* Mouse distance that advances one frame when dragging inside a video. */
+#define SCRUB_PIXELS_PER_FRAME 24.0f
+
 #define BOARD_PATH_CAP 4096
 #define BOARD_NAME_CAP 192
 
@@ -83,6 +86,9 @@ typedef struct App {
     float drag_pan_x;
     float drag_pan_y;
     bool drag_moved;
+    MediaItem *shift_click_item;
+    bool shift_click_was_selected;
+    bool scrub_from_bar;
     float marquee_x0;
     float marquee_y0;
     float marquee_x1;
@@ -94,6 +100,8 @@ typedef struct App {
     /* Scrub scheduling: preview while moving, exact when the drag settles. */
     uint64_t scrub_last_request_ns;
     double scrub_target;
+    double scrub_start_time;
+    float scrub_start_mx;
     bool scrub_exact_sent;
 
     /* Drag & drop overlay + debounce batch */
