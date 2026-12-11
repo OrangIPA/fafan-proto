@@ -1,5 +1,6 @@
 #include "media_internal.h"
 
+#include <libavutil/pixdesc.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -85,7 +86,9 @@ bool media_probe_streams(MediaItem *m, AVFormatContext *fmt,
                         (strlen(fmt_name) > 5 &&
                          strcmp(fmt_name + strlen(fmt_name) - 5, "_pipe") == 0);
     bool single_frame = vst->nb_frames == 1 && m->duration < 0.2;
-    m->is_video = !(pipe_demuxer || (single_frame && aidx < 0));
+    bool still_codec = vst->codecpar->codec_id == AV_CODEC_ID_EXR;
+    m->is_video = m->is_sequence ||
+                  !(pipe_demuxer || still_codec || (single_frame && aidx < 0));
 
     /* Animated gifs look nicer looping by default. */
     if (m->is_video && strstr(fmt_name, "gif")) {
@@ -95,6 +98,75 @@ bool media_probe_streams(MediaItem *m, AVFormatContext *fmt,
     *out_vidx = vidx;
     *out_aidx = aidx;
     return true;
+}
+
+/* FFmpeg tags EXR and other linear-light stills with AVCOL_TRC_LINEAR.
+   swscale converts their float pixels to 8-bit but leaves the linear values
+   untouched, which makes them look very dark on an sRGB display. Convert them
+   through a 16-bit intermediate with an sRGB lookup table instead. */
+
+static float linear_to_srgb(float v)
+{
+    if (!(v > 0.0f)) {
+        return 0.0f;
+    }
+    if (v >= 1.0f) {
+        return 1.0f;
+    }
+    if (v <= 0.0031308f) {
+        return v * 12.92f;
+    }
+    return 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+}
+
+static const uint8_t *linear_srgb_lut(void)
+{
+    static uint8_t lut[65536];
+    static SDL_InitState init;
+    if (SDL_ShouldInit(&init)) {
+        for (int i = 0; i < 65536; i++) {
+            lut[i] = (uint8_t)lroundf(linear_to_srgb((float)i / 65535.0f) * 255.0f);
+        }
+        SDL_SetInitialized(&init, true);
+    }
+    return lut;
+}
+
+/* OpenEXR alpha is premultiplied by convention. Undo that while converting so
+   the straight-alpha texture blends without dark fringes. */
+void media_srgb_from_rgba64(const uint8_t *src, int src_stride,
+                            uint8_t *dst, int dst_stride, int w, int h,
+                            bool premultiplied)
+{
+    const uint8_t *lut = linear_srgb_lut();
+    for (int y = 0; y < h; y++) {
+        const uint16_t *s = (const uint16_t *)(src + (size_t)y * (size_t)src_stride);
+        uint8_t *d = dst + (size_t)y * (size_t)dst_stride;
+        for (int x = 0; x < w; x++, s += 4, d += 4) {
+            unsigned r = s[0];
+            unsigned g = s[1];
+            unsigned b = s[2];
+            unsigned a = s[3];
+            if (premultiplied && a > 0 && a < 65535) {
+                r = (r * 65535u + a / 2u) / a;
+                g = (g * 65535u + a / 2u) / a;
+                b = (b * 65535u + a / 2u) / a;
+                if (r > 65535u) {
+                    r = 65535u;
+                }
+                if (g > 65535u) {
+                    g = 65535u;
+                }
+                if (b > 65535u) {
+                    b = 65535u;
+                }
+            }
+            d[0] = lut[r];
+            d[1] = lut[g];
+            d[2] = lut[b];
+            d[3] = (uint8_t)((a + 128u) / 257u);
+        }
+    }
 }
 
 bool media_decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
@@ -113,7 +185,9 @@ bool media_decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
     uint8_t *rgba = NULL;
     uint8_t *planes[4] = {0};
     int linesize[4] = {0};
+    int rgba_pitch = 0;
     struct SwsContext *sws = NULL;
+    bool rgba_allocated = false;
     bool ok = false;
 
     if (!ctx || !pkt || !frame) {
@@ -171,13 +245,18 @@ bool media_decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
         out_h = (int)lround((double)out_h * scale);
     }
 
-    int buf_size = av_image_alloc(planes, linesize, out_w, out_h, AV_PIX_FMT_RGBA, 32);
+    const AVPixFmtDescriptor *src_desc = av_pix_fmt_desc_get(ctx->pix_fmt);
+    bool has_alpha = src_desc && (src_desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    bool linear = frame->color_trc == AVCOL_TRC_LINEAR;
+    bool premultiplied = linear && has_alpha && codec->id == AV_CODEC_ID_EXR;
+    enum AVPixelFormat out_fmt = linear ? AV_PIX_FMT_RGBA64 : AV_PIX_FMT_RGBA;
+
+    int buf_size = av_image_alloc(planes, linesize, out_w, out_h, out_fmt, 32);
     if (buf_size < 0) {
         snprintf(err, errlen, "out of memory for image");
         goto done;
     }
-    rgba = planes[0];
-    sws = sws_getContext(src_w, src_h, ctx->pix_fmt, out_w, out_h, AV_PIX_FMT_RGBA,
+    sws = sws_getContext(src_w, src_h, ctx->pix_fmt, out_w, out_h, out_fmt,
                          SWS_BILINEAR, NULL, NULL, NULL);
     if (!sws) {
         snprintf(err, errlen, "could not scale image");
@@ -186,13 +265,27 @@ bool media_decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
     sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, src_h,
               planes, linesize);
 
+    rgba = planes[0];
+    rgba_pitch = linesize[0];
+    if (linear) {
+        rgba_pitch = out_w * 4;
+        rgba = (uint8_t *)av_malloc((size_t)rgba_pitch * (size_t)out_h);
+        if (!rgba) {
+            snprintf(err, errlen, "out of memory for image");
+            goto done;
+        }
+        rgba_allocated = true;
+        media_srgb_from_rgba64(planes[0], linesize[0], rgba, rgba_pitch, out_w, out_h,
+                               premultiplied);
+    }
+
     texture = SDL_CreateTexture(m->renderer, SDL_PIXELFORMAT_RGBA32,
                                 SDL_TEXTUREACCESS_STREAMING, out_w, out_h);
     if (!texture) {
         snprintf(err, errlen, "could not create texture: %s", SDL_GetError());
         goto done;
     }
-    if (!SDL_UpdateTexture(texture, NULL, rgba, linesize[0])) {
+    if (!SDL_UpdateTexture(texture, NULL, rgba, rgba_pitch)) {
         snprintf(err, errlen, "could not upload image: %s", SDL_GetError());
         SDL_DestroyTexture(texture);
         texture = NULL;
@@ -212,6 +305,9 @@ bool media_decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
     ok = true;
 
 done:
+    if (rgba_allocated) {
+        av_free(rgba);
+    }
     if (planes[0]) {
         av_freep(&planes[0]);
     }

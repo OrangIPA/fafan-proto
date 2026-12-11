@@ -1,5 +1,6 @@
 #include "media_internal.h"
 
+#include <libavutil/pixdesc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,8 +284,16 @@ static void handle_video_frame(MediaDecoder *d, AVFrame *frame)
         return;
     }
 
-    sws_scale(d->sws, (const uint8_t *const *)frame->data, frame->linesize, 0,
-              frame->height, out->data, out->linesize);
+    if (d->linear) {
+        sws_scale(d->sws, (const uint8_t *const *)frame->data, frame->linesize, 0,
+                  frame->height, d->linear_frame->data, d->linear_frame->linesize);
+        media_srgb_from_rgba64(d->linear_frame->data[0], d->linear_frame->linesize[0],
+                               out->data[0], out->linesize[0], d->out_w, d->out_h,
+                               d->premultiplied);
+    } else {
+        sws_scale(d->sws, (const uint8_t *const *)frame->data, frame->linesize, 0,
+                  frame->height, out->data, out->linesize);
+    }
     out->pts = (int64_t)llround(pts * (double)AV_TIME_BASE);
     out->duration = 1;
 
@@ -383,6 +392,10 @@ static bool open_video_decoder(MediaDecoder *d)
     if (d->out_h < 2) {
         d->out_h = 2;
     }
+    d->linear = d->vstream->codecpar->codec_id == AV_CODEC_ID_EXR;
+    if (d->linear) {
+        d->use_nv12 = false;
+    }
     if (d->use_nv12) {
         d->out_w &= ~1;
         d->out_h &= ~1;
@@ -393,12 +406,29 @@ static bool open_video_decoder(MediaDecoder *d)
     }
     d->out_fmt = d->use_nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_RGBA;
 
+    enum AVPixelFormat sws_fmt = d->linear ? AV_PIX_FMT_RGBA64 : d->out_fmt;
     d->sws = sws_getContext(d->vctx->width, d->vctx->height, d->vctx->pix_fmt,
-                            d->out_w, d->out_h, d->out_fmt,
+                            d->out_w, d->out_h, sws_fmt,
                             SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->sws) {
         fail_decoder(d, "could not create video scaler", 0);
         return false;
+    }
+    if (d->linear) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(d->vctx->pix_fmt);
+        d->premultiplied = desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+        d->linear_frame = av_frame_alloc();
+        if (!d->linear_frame) {
+            fail_decoder(d, "out of memory", 0);
+            return false;
+        }
+        d->linear_frame->format = AV_PIX_FMT_RGBA64;
+        d->linear_frame->width = d->out_w;
+        d->linear_frame->height = d->out_h;
+        if (av_frame_get_buffer(d->linear_frame, 32) < 0) {
+            fail_decoder(d, "out of memory for linear image frame", 0);
+            return false;
+        }
     }
     d->vframe = av_frame_alloc();
     if (!d->vframe) {

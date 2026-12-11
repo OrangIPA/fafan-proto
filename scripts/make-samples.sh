@@ -121,6 +121,14 @@ ffmpeg -hide_banner -loglevel error -y \
     "$out/poster.jpg"
 
 ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=800x600:rate=1:duration=1" -frames:v 1 \
+    -pix_fmt gbrpf32le -compression zip1 "$out/poster.exr"
+
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=320x240:rate=12:duration=1" \
+    -pix_fmt gbrpf32le -compression zip1 "$out/anim.%02d.exr"
+
+ffmpeg -hide_banner -loglevel error -y \
     -f lavfi -i "testsrc2=size=640x480:rate=12:duration=3" \
     -vf "split[a][b];[a]palettegen[p];[b][p]paletteuse" \
     "$out/anim.gif"

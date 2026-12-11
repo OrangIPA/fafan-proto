@@ -71,10 +71,13 @@ struct MediaDecoder {
     AVStream *vstream;
     struct SwsContext *sws;
     AVFrame *vframe;
+    AVFrame *linear_frame; /* RGBA64 scratch for linear-light sequences */
     AVPacket *pkt;
     int out_w;
     int out_h;
     int out_fmt; /* AVPixelFormat */
+    bool linear;
+    bool premultiplied;
     double fps;
     double drop_until;
     double last_vpts;
@@ -140,6 +143,11 @@ bool media_probe_streams(MediaItem *m, AVFormatContext *fmt, int *out_vidx,
                          int *out_aidx);
 bool media_decode_still_image(MediaItem *m, AVFormatContext *fmt, int vidx,
                               char *err, int errlen);
+
+/* Converts an RGBA64 frame holding linear-light values to an RGBA8 frame with
+   the sRGB transfer applied. Shared by stills and EXR image sequences. */
+void media_srgb_from_rgba64(const uint8_t *src, int src_stride, uint8_t *dst,
+                            int dst_stride, int w, int h, bool premultiplied);
 
 /* Audio worker lifecycle. media_audio_init() creates/binds the SDL stream;
    media_audio_start() launches the background worker. */

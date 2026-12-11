@@ -7,7 +7,7 @@
 #include "app.h"
 #include "util.h"
 
-#define MAX_FILES_PER_BATCH 256
+#define MAX_FILES_PER_BATCH 1024
 #define HUD_MIN_W 120.0f
 #define HUD_MIN_H 90.0f
 #define ZOOM_MIN 0.05f

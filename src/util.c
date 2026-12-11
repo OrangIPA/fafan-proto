@@ -5,8 +5,10 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -23,9 +25,10 @@
 #endif
 
 static const char *const kMediaExtensions[] = {
-    "mp4",  "m4v",  "mkv",  "webm", "mov",  "avi",  "mpg", "mpeg", "m2ts",
-    "ts",   "ogv",  "wmv",  "flv",  "3gp",  "gif",  "apng", "png", "jpg",
-    "jpeg", "webp", "bmp",  "tif",  "tiff", "avif", "heic", "mts", "vob",
+    "mp4",  "m4v",  "mkv",  "webm", "mov",  "avi",  "mpg",  "mpeg", "m2ts",
+    "ts",   "ogv",  "wmv",  "flv",  "3gp",  "gif",  "apng", "png",  "jpg",
+    "jpeg", "webp", "bmp",  "tif",  "tiff", "avif", "heic", "exr",  "mts",
+    "vob",
 };
 
 bool fafan_has_media_extension(const char *path)
@@ -55,6 +58,142 @@ bool fafan_has_board_extension(const char *path)
     }
     const char *dot = strrchr(path, '.');
     return dot && SDL_strcasecmp(dot, ".fafan") == 0;
+}
+
+/* FFmpeg's image2 demuxer accepts paths like frame.%04d.exr or frame.%d.exr. */
+typedef struct SequencePattern {
+    const char *base; /* start of the file name inside the full path */
+    size_t prefix_len;
+    size_t suffix_off; /* offset from base to the text after %d */
+    int width;         /* 0 for %d, otherwise the zero-padded width */
+} SequencePattern;
+
+static bool sequence_parse_pattern(const char *path, SequencePattern *out)
+{
+    if (!path || !out) {
+        return false;
+    }
+    const char *base = fafan_basename(path);
+    const char *spec = NULL;
+    const char *suffix = NULL;
+    int width = 0;
+
+    for (const char *p = strchr(base, '%'); p; p = strchr(p + 1, '%')) {
+        const char *q = p + 1;
+        int w = 0;
+        while (isdigit((unsigned char)*q) && w <= 64) {
+            w = w * 10 + (*q - '0');
+            q++;
+        }
+        if (*q != 'd' || w > 64) {
+            continue;
+        }
+        spec = p;
+        suffix = q + 1;
+        width = w;
+    }
+    if (!spec || !suffix) {
+        return false;
+    }
+    out->base = base;
+    out->prefix_len = (size_t)(spec - base);
+    out->suffix_off = (size_t)(suffix - base);
+    out->width = width;
+    return true;
+}
+
+typedef struct SequenceScan {
+    const SequencePattern *pattern;
+    const char *suffix;
+    size_t suffix_len;
+    int first;
+} SequenceScan;
+
+static SDL_EnumerationResult SDLCALL sequence_scan_callback(void *userdata,
+                                                            const char *dirname,
+                                                            const char *fname)
+{
+    SequenceScan *scan = (SequenceScan *)userdata;
+    const SequencePattern *pat = scan->pattern;
+    if (!fname) {
+        return SDL_ENUM_CONTINUE;
+    }
+
+    size_t name_len = strlen(fname);
+    if (name_len <= pat->prefix_len + scan->suffix_len) {
+        return SDL_ENUM_CONTINUE;
+    }
+    if (strncmp(fname, pat->base, pat->prefix_len) != 0) {
+        return SDL_ENUM_CONTINUE;
+    }
+    if (strcmp(fname + name_len - scan->suffix_len, scan->suffix) != 0) {
+        return SDL_ENUM_CONTINUE;
+    }
+
+    const char *digits = fname + pat->prefix_len;
+    size_t digits_len = name_len - pat->prefix_len - scan->suffix_len;
+    if (digits_len == 0 || digits_len >= 18) {
+        return SDL_ENUM_CONTINUE;
+    }
+    for (size_t i = 0; i < digits_len; i++) {
+        if (!isdigit((unsigned char)digits[i])) {
+            return SDL_ENUM_CONTINUE;
+        }
+    }
+    if (pat->width > 0 && digits_len != (size_t)pat->width) {
+        return SDL_ENUM_CONTINUE;
+    }
+
+    char buf[32];
+    memcpy(buf, digits, digits_len);
+    buf[digits_len] = '\0';
+    long value = strtol(buf, NULL, 10);
+    if (value < 0 || value > INT_MAX) {
+        return SDL_ENUM_CONTINUE;
+    }
+    if (pat->width == 0) {
+        char canonical[32];
+        SDL_snprintf(canonical, sizeof(canonical), "%ld", value);
+        if (strlen(canonical) != digits_len ||
+            memcmp(canonical, digits, digits_len) != 0) {
+            return SDL_ENUM_CONTINUE;
+        }
+    }
+
+    if (scan->first < 0 || value < scan->first) {
+        scan->first = (int)value;
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+bool fafan_path_is_sequence_pattern(const char *path)
+{
+    SequencePattern pattern;
+    return sequence_parse_pattern(path, &pattern);
+}
+
+bool fafan_sequence_first_frame(const char *path, int *out_first)
+{
+    SequencePattern pattern;
+    if (!path || !out_first || !sequence_parse_pattern(path, &pattern)) {
+        return false;
+    }
+
+    char dir[4096];
+    fafan_path_dirname(path, dir, sizeof(dir));
+
+    SequenceScan scan;
+    scan.pattern = &pattern;
+    scan.suffix = pattern.base + pattern.suffix_off;
+    scan.suffix_len = strlen(scan.suffix);
+    scan.first = -1;
+    SDL_EnumerateDirectory(dir, sequence_scan_callback, &scan);
+
+    if (scan.first < 0) {
+        return false;
+    }
+    *out_first = scan.first;
+    return true;
 }
 
 static bool path_sep(char c)

@@ -23,8 +23,13 @@ to the same media time** for side-by-side comparison.
   anchor video's current time. From then on, play, pause, seek, scrub, and
   frame-step commands apply to the whole group. Synced items get a coloured
   border and badge.
-- **Images** (PNG/JPEG/WebP/BMP/TIFF/AVIF, transparent PNGs included) and
-  **animated GIF/APNG** clips.
+- **Images** (PNG/JPEG/WebP/BMP/TIFF/AVIF/EXR, transparent PNGs included) and
+  **animated GIF/APNG** clips. Linear EXR renders are converted to sRGB for
+  display.
+- **EXR sequences**: drop all frames (`shot.0001.exr`, `shot.0002.exr`, ...) or
+  their folder and they load as one video. Numbered frames are detected
+  automatically; the default playback rate is 24 fps and can be changed with
+  `FAFAN_SEQUENCE_FPS`.
 - **Frame stepping** with `,` / `.` or `Alt+Left` / `Alt+Right`.
 - **Loop and mute** per clip, clickable in the hover HUD.
 - **Persistent audio badge**: every clip with an audio track gets a speaker
@@ -259,7 +264,8 @@ Other useful flags:
 
 For diagnostics, `FAFAN_NO_NV12=1` forces RGBA frame uploads instead of NV12.
 `FAFAN_FRAME_CACHE_MB=N` sets the decoded-frame cache budget per clip (default
-96 MB; `0` disables the cache).
+96 MB; `0` disables the cache). `FAFAN_SEQUENCE_FPS=N` sets the playback rate
+for EXR image sequences (default 24).
 
 Generate a small local sample set with:
 
@@ -358,7 +364,16 @@ src/util.c          paths, file timestamps, time formatting
   exactly the same time delta from a shared tick, so they cannot drift relative
   to each other. A seek is a request to the worker; audio is flushed at the same
   time.
-- **Images are decoded once** with FFmpeg and cached as an SDL texture.
+- **Images are decoded once** with FFmpeg and cached as an SDL texture. EXR
+  stills use FFmpeg's OpenEXR decoder; because EXR is linear-light and the
+  renderer is sRGB, values are converted with an sRGB transfer curve (and
+  premultiplied EXR alpha is un-premultiplied) before upload. Highlights above
+  1.0 clip to white.
+- **EXR sequences** are fed to the normal video worker through FFmpeg's image2
+  demuxer, so seeking, frame stepping, the scrub cache and sync groups work the
+  same way as for a movie. Their linear frames use the same sRGB conversion as
+  still EXRs. Sequence fps defaults to 24; set `FAFAN_SEQUENCE_FPS` before
+  loading to override it.
 - The renderer is plain `SDL_Renderer` (OpenGL on Linux, D3D on Windows). No
   GPU video decoding yet; textures are capped at 1920 px wide for videos and
   4096 px for stills.
@@ -373,6 +388,8 @@ src/util.c          paths, file timestamps, time formatting
   preceding keyframe; the decoded-frame cache makes repeat passes instant, but
   there is no disk cache or intraframe transcode yet.
 - No undo or video trimming yet.
+- Image sequences share one global playback rate (`FAFAN_SEQUENCE_FPS`, default
+  24 fps); there is no per-sequence rate control in the UI yet.
 - Switching boards saves the current one first. Changes autosave automatically,
   but there is no undo or unsaved-changes prompt.
 - Board files reference media by path. Moving media outside the board's

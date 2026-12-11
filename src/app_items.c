@@ -1,5 +1,7 @@
 #include "app_internal.h"
 
+#include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -298,6 +300,103 @@ static int str_ptr_cmp(const void *a, const void *b)
     return strcmp(*sa, *sb);
 }
 
+/* Drag & drop collects every EXR frame as a separate path. Detect runs like
+   shot.0001.exr, shot.0002.exr, ... and load them through FFmpeg's image2
+   demuxer as one video instead. */
+
+typedef struct SeqFile {
+    const char *path;
+    int index;
+    int number;
+    int width;
+    bool padded;
+    size_t digits_off;
+    size_t ext_off;
+} SeqFile;
+
+static bool seq_file_parse(const char *path, int index, SeqFile *out)
+{
+    const char *base = fafan_basename(path);
+    const char *dot = strrchr(base, '.');
+    if (!dot || SDL_strcasecmp(dot, ".exr") != 0) {
+        return false;
+    }
+    const char *digits = dot;
+    while (digits > base && isdigit((unsigned char)digits[-1])) {
+        digits--;
+    }
+    size_t digits_len = (size_t)(dot - digits);
+    if (digits_len == 0 || digits_len >= 18) {
+        return false;
+    }
+    char buf[32];
+    memcpy(buf, digits, digits_len);
+    buf[digits_len] = '\0';
+    char *end = NULL;
+    long value = strtol(buf, &end, 10);
+    if (!end || *end != '\0' || value < 0 || value > INT_MAX) {
+        return false;
+    }
+    out->path = path;
+    out->index = index;
+    out->number = (int)value;
+    out->width = (int)digits_len;
+    out->padded = digits_len > 1 && digits[0] == '0';
+    out->digits_off = (size_t)(digits - path);
+    out->ext_off = (size_t)(dot - path);
+    return true;
+}
+
+static int seq_file_cmp(const void *pa, const void *pb)
+{
+    const SeqFile *a = (const SeqFile *)pa;
+    const SeqFile *b = (const SeqFile *)pb;
+    size_t common = a->digits_off < b->digits_off ? a->digits_off : b->digits_off;
+    int cmp = memcmp(a->path, b->path, common);
+    if (cmp != 0) {
+        return cmp;
+    }
+    if (a->digits_off != b->digits_off) {
+        return a->digits_off < b->digits_off ? -1 : 1;
+    }
+    cmp = strcmp(a->path + a->ext_off, b->path + b->ext_off);
+    if (cmp != 0) {
+        return cmp;
+    }
+    if (a->number != b->number) {
+        return a->number < b->number ? -1 : 1;
+    }
+    return 0;
+}
+
+static bool seq_file_same_group(const SeqFile *a, const SeqFile *b)
+{
+    if (a->digits_off != b->digits_off ||
+        memcmp(a->path, b->path, a->digits_off) != 0) {
+        return false;
+    }
+    return strcmp(a->path + a->ext_off, b->path + b->ext_off) == 0;
+}
+
+static char *seq_build_pattern(const SeqFile *file, bool uniform_width)
+{
+    char spec[16];
+    if (uniform_width) {
+        SDL_snprintf(spec, sizeof(spec), "%%0%dd", file->width);
+    } else {
+        fafan_strlcpy(spec, "%d", sizeof(spec));
+    }
+    const char *ext = file->path + file->ext_off;
+    size_t len = file->digits_off + strlen(spec) + strlen(ext) + 1;
+    char *pattern = (char *)SDL_malloc(len);
+    if (!pattern) {
+        return NULL;
+    }
+    SDL_snprintf(pattern, len, "%.*s%s%s", (int)file->digits_off, file->path,
+                 spec, ext);
+    return pattern;
+}
+
 static SDL_EnumerationResult SDLCALL directory_callback(void *userdata,
                                                         const char *dirname,
                                                         const char *fname)
@@ -413,12 +512,97 @@ void app_add_paths(App *a, const char *const *paths, int count,
         qsort(files.items, (size_t)files.count, sizeof(char *), str_ptr_cmp);
     }
 
+    /* Group matching EXR frames into one image2 pattern per contiguous run. */
+    int *seq_for_file = NULL;
+    char **seq_patterns = NULL;
+    bool *seq_loaded = NULL;
+    int seq_count = 0;
+    if (files.count > 1) {
+        SeqFile *seq_files =
+            (SeqFile *)SDL_calloc((size_t)files.count, sizeof(SeqFile));
+        int seq_file_count = 0;
+        if (seq_files) {
+            for (int i = 0; i < files.count; i++) {
+                if (seq_file_parse(files.items[i], i, &seq_files[seq_file_count])) {
+                    seq_file_count++;
+                }
+            }
+        }
+        if (seq_file_count > 1) {
+            qsort(seq_files, (size_t)seq_file_count, sizeof(SeqFile), seq_file_cmp);
+            seq_for_file = (int *)SDL_malloc((size_t)files.count * sizeof(int));
+            seq_patterns =
+                (char **)SDL_calloc((size_t)files.count, sizeof(char *));
+            seq_loaded = (bool *)SDL_calloc((size_t)files.count, sizeof(bool));
+        }
+        if (seq_for_file && seq_patterns && seq_loaded) {
+            for (int i = 0; i < files.count; i++) {
+                seq_for_file[i] = -1;
+            }
+            for (int i = 0; i < seq_file_count;) {
+                int j = i + 1;
+                while (j < seq_file_count &&
+                       seq_file_same_group(&seq_files[i], &seq_files[j]) &&
+                       seq_files[j].number == seq_files[j - 1].number + 1) {
+                    j++;
+                }
+                int run = j - i;
+                if (run >= 2) {
+                    bool uniform = true;
+                    for (int k = i + 1; k < j; k++) {
+                        if (seq_files[k].width != seq_files[i].width) {
+                            uniform = false;
+                            break;
+                        }
+                    }
+                    bool usable = true;
+                    if (!uniform) {
+                        for (int k = i; k < j; k++) {
+                            if (seq_files[k].padded) {
+                                usable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (usable) {
+                        char *pattern = seq_build_pattern(&seq_files[i], uniform);
+                        if (pattern) {
+                            int seq = seq_count++;
+                            seq_patterns[seq] = pattern;
+                            for (int k = i; k < j; k++) {
+                                seq_for_file[seq_files[k].index] = seq;
+                            }
+                        }
+                    }
+                }
+                i = run >= 2 ? j : i + 1;
+            }
+        } else {
+            SDL_free(seq_for_file);
+            seq_for_file = NULL;
+            SDL_free(seq_patterns);
+            seq_patterns = NULL;
+            SDL_free(seq_loaded);
+            seq_loaded = NULL;
+        }
+        SDL_free(seq_files);
+    }
+
     int before = a->item_count;
     int failed = 0;
     char first_error[192] = {0};
     for (int i = 0; i < files.count && i < MAX_FILES_PER_BATCH; i++) {
+        const char *load_path = files.items[i];
+        if (seq_for_file && seq_for_file[i] >= 0) {
+            int seq = seq_for_file[i];
+            if (seq_loaded[seq]) {
+                continue;
+            }
+            seq_loaded[seq] = true;
+            load_path = seq_patterns[seq];
+        }
         char err[192] = {0};
-        MediaItem *m = media_open(files.items[i], a->renderer, a->audio_device,
+        MediaItem *m = media_open(load_path, a->renderer, a->audio_device,
                                   err, (int)sizeof(err));
         if (!m) {
             failed++;
@@ -426,19 +610,26 @@ void app_add_paths(App *a, const char *const *paths, int count,
                 fafan_strlcpy(first_error, err[0] ? err : "unknown error",
                               sizeof(first_error));
             }
-            SDL_Log("fafan: failed to load '%s': %s", files.items[i],
+            SDL_Log("fafan: failed to load '%s': %s", load_path,
                     err[0] ? err : "unknown error");
             continue;
         }
         SDL_Log("fafan: loaded '%s' kind=%s duration=%.3f tex=%dx%d audio=%d ready=%d",
-                m->name, m->is_video ? "video" : "image", m->duration, m->src_w,
-                m->src_h, m->has_audio, m->audio_ready);
+                m->name,
+                m->is_video ? (m->is_sequence ? "sequence" : "video") : "image",
+                m->duration, m->src_w, m->src_h, m->has_audio, m->audio_ready);
         app_append_item(a, m);
     }
     if (a->audio_device) {
         app_bind_pending_audio(a);
     }
     int added = a->item_count - before;
+    for (int i = 0; i < seq_count; i++) {
+        SDL_free(seq_patterns[i]);
+    }
+    SDL_free(seq_patterns);
+    SDL_free(seq_loaded);
+    SDL_free(seq_for_file);
     strvec_free(&files);
 
     if (added > 0) {

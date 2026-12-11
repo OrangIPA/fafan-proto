@@ -550,7 +550,7 @@ static void render_empty_state(App *a)
                        box.y + 88.0f, COL_TEXT);
     draw_text_centered(a->renderer, a->font_ui, "or press O to open files", cx,
                        box.y + 124.0f, COL_MUTED);
-    draw_text_centered(a->renderer, a->font_ui, "MP4  MKV  MOV  WEBM  GIF  PNG  JPG  WEBP",
+    draw_text_centered(a->renderer, a->font_ui, "MP4  MKV  MOV  WEBM  GIF  PNG  JPG  WEBP  EXR",
                        cx, box.y + box.h - 72.0f, COL_DIM);
     draw_text_centered(a->renderer, a->font_ui,
                        "Select 2+ videos and press S to sync their time", cx,

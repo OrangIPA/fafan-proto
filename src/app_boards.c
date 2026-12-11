@@ -33,6 +33,18 @@ void app_clear_board(App *a)
     app_update_window_title(a);
 }
 
+static bool board_path_found(const char *path, SDL_PathInfo *info)
+{
+    if (SDL_GetPathInfo(path, info)) {
+        return true;
+    }
+    if (fafan_path_is_sequence_pattern(path)) {
+        int first = 0;
+        return fafan_sequence_first_frame(path, &first);
+    }
+    return false;
+}
+
 static void path_relative_to_dir(const char *base_dir, const char *path, char *out,
                                  size_t outlen)
 {
@@ -363,14 +375,14 @@ bool app_load_board(App *a, const char *path)
         bool found = false;
         if (rel[0]) {
             fafan_path_join(board_dir, rel, resolved, sizeof(resolved));
-            if (SDL_GetPathInfo(resolved, &info)) {
+            if (board_path_found(resolved, &info)) {
                 found = true;
             }
         }
         if (!found && abs[0]) {
             char abs_path[BOARD_PATH_CAP];
             fafan_path_absolute(abs, abs_path, sizeof(abs_path));
-            if (SDL_GetPathInfo(abs_path, &info)) {
+            if (board_path_found(abs_path, &info)) {
                 fafan_strlcpy(resolved, abs_path, sizeof(resolved));
                 found = true;
             }

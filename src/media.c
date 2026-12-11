@@ -28,6 +28,21 @@ bool media_nv12_supported(SDL_Renderer *renderer)
     return g_nv12_ok;
 }
 
+#define SEQUENCE_DEFAULT_FPS 24.0
+
+static double media_sequence_fps(void)
+{
+    const char *env = SDL_getenv("FAFAN_SEQUENCE_FPS");
+    if (env && env[0]) {
+        char *end = NULL;
+        double v = strtod(env, &end);
+        if (end && end != env && fafan_isfinite(v) && v >= 1.0 && v <= 240.0) {
+            return v;
+        }
+    }
+    return SEQUENCE_DEFAULT_FPS;
+}
+
 MediaItem *media_open(const char *path, SDL_Renderer *renderer,
                       SDL_AudioDeviceID audio_device,
                       char *err, int errlen)
@@ -47,8 +62,29 @@ MediaItem *media_open(const char *path, SDL_Renderer *renderer,
         return NULL;
     }
 
+    /* A path may be a literal file that happens to contain '%', so only treat
+       it as a sequence pattern when no file with that exact name exists. */
+    SDL_PathInfo literal;
+    bool sequence = !SDL_GetPathInfo(path, &literal) &&
+                    fafan_path_is_sequence_pattern(path);
+    AVDictionary *opts = NULL;
+    if (sequence) {
+        int first = 0;
+        if (!fafan_sequence_first_frame(path, &first)) {
+            if (err) {
+                snprintf(err, errlen, "no frames found in image sequence");
+            }
+            return NULL;
+        }
+        char fpsbuf[32];
+        SDL_snprintf(fpsbuf, sizeof(fpsbuf), "%.6g", media_sequence_fps());
+        av_dict_set(&opts, "framerate", fpsbuf, 0);
+        av_dict_set_int(&opts, "start_number", first, 0);
+    }
+
     AVFormatContext *fmt = NULL;
-    int ret = avformat_open_input(&fmt, path, NULL, NULL);
+    int ret = avformat_open_input(&fmt, path, NULL, opts ? &opts : NULL);
+    av_dict_free(&opts);
     if (ret < 0) {
         char avbuf[160] = {0};
         av_strerror(ret, avbuf, sizeof(avbuf));
@@ -87,6 +123,7 @@ MediaItem *media_open(const char *path, SDL_Renderer *renderer,
         return NULL;
     }
     fafan_ascii_sanitize(m->name);
+    m->is_sequence = sequence;
     m->renderer = renderer;
     m->scale = 1.0f;
 
@@ -263,8 +300,16 @@ void media_pump(MediaItem *m)
         if (chosen >= 0) {
             chosen_pts = before_pts;
         } else if (nearest >= 0) {
-            chosen = nearest;
-            chosen_pts = (double)d->ready[nearest]->pts / (double)AV_TIME_BASE;
+            /* If we already show a frame closer to the playhead than the
+               nearest decoded one, keep it. This stops a paused clip from
+               drifting onto the next frame after its exact frame was shown. */
+            double nearest_pts =
+                (double)d->ready[nearest]->pts / (double)AV_TIME_BASE;
+            double current_diff = m->tex_ready ? fabs(m->shown_time - t) : 1e30;
+            if (fabs(nearest_pts - t) + 1e-9 < current_diff) {
+                chosen = nearest;
+                chosen_pts = nearest_pts;
+            }
         }
     }
 
@@ -482,6 +527,9 @@ void media_close(MediaItem *m)
         }
         if (d->vframe) {
             av_frame_free(&d->vframe);
+        }
+        if (d->linear_frame) {
+            av_frame_free(&d->linear_frame);
         }
         if (d->pkt) {
             av_packet_free(&d->pkt);

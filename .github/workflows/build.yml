@@ -60,8 +60,10 @@ jobs:
       - name: Self test (offscreen, software renderer)
         run: |
           SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software \
-          FAFAN_NO_NV12=1 ./build/fafan --test --screenshot build/selftest.bmp \
-            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif
+          FAFAN_NO_NV12=1 FAFAN_SEQUENCE_FPS=12 \
+          ./build/fafan --test --screenshot build/selftest.bmp \
+            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif \
+            build/samples/poster.exr 'build/samples/anim.%02d.exr'
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -92,9 +94,10 @@ jobs:
       - name: Self test the AppImage
         run: |
           SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software \
-          FAFAN_NO_NV12=1 APPIMAGE_EXTRACT_AND_RUN=1 \
+          FAFAN_NO_NV12=1 FAFAN_SEQUENCE_FPS=12 APPIMAGE_EXTRACT_AND_RUN=1 \
           ./dist/fafan-linux-x86_64.AppImage --test --screenshot build/appimage-selftest.bmp \
-            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif
+            build/samples/a_blue.mp4 build/samples/b_green.mp4 build/samples/anim.gif \
+            build/samples/poster.exr 'build/samples/anim.%02d.exr'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -135,9 +138,10 @@ jobs:
 
       - name: Self test (offscreen, software renderer)
         run: |
-          export SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software FAFAN_NO_NV12=1
+          export SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software FAFAN_NO_NV12=1 FAFAN_SEQUENCE_FPS=12
           ./build-test/fafan.exe --test --screenshot build-test/selftest.bmp \
-            build-test/samples/a_blue.mp4 build-test/samples/b_green.mp4 build-test/samples/anim.gif
+            build-test/samples/a_blue.mp4 build-test/samples/b_green.mp4 build-test/samples/anim.gif \
+            build-test/samples/poster.exr 'build-test/samples/anim.%02d.exr'
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -48,6 +48,12 @@ bool fafan_has_media_extension(const char *path);
 /* True if the path ends in .fafan (case-insensitive). */
 bool fafan_has_board_extension(const char *path);
 
+/* True if the path looks like an FFmpeg image2 pattern (frame.%04d.exr). */
+bool fafan_path_is_sequence_pattern(const char *path);
+
+/* Finds the lowest frame number matching an image sequence pattern. */
+bool fafan_sequence_first_frame(const char *path, int *out_first);
+
 /* Small path helpers used by board save/load. */
 bool fafan_path_is_absolute(const char *path);
 void fafan_path_dirname(const char *path, char *buf, size_t buflen);

@@ -16,9 +16,10 @@ typedef struct MediaDecoder MediaDecoder;
  * the media_*.c implementation files.
  */
 typedef struct MediaItem {
-    char *path;       /* full path (UTF-8) */
+    char *path;       /* full path (UTF-8) or image2 pattern */
     char *name;       /* basename, ASCII-sanitized for the bitmap UI font */
     bool is_video;
+    bool is_sequence; /* path is an image2 pattern loaded as a video */
     bool has_audio;   /* the file contains an audio stream (UI capability) */
     bool audio_ready; /* an SDL audio stream is bound and can actually play */
     bool muted;

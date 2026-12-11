@@ -6,7 +6,7 @@
 
 static const SDL_DialogFileFilter kOpenFilters[] = {
     {"Media files",
-     "mp4;mkv;webm;mov;avi;m4v;mpg;mpeg;ts;m2ts;ogv;wmv;flv;gif;apng;png;jpg;jpeg;webp;bmp;tif;tiff;avif"},
+     "mp4;mkv;webm;mov;avi;m4v;mpg;mpeg;ts;m2ts;ogv;wmv;flv;gif;apng;png;jpg;jpeg;webp;bmp;tif;tiff;avif;exr"},
     {"All files", "*"},
 };
 
