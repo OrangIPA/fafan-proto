@@ -182,6 +182,7 @@ bool app_init(App *a, int width, int height, bool fullscreen)
     SDL_zero(*a);
     a->zoom = 1.0f;
     a->next_group_id = 1;
+    a->next_overlay_group = 1;
     a->audio_device = 0;
     a->last_frame_ns = SDL_GetTicksNS();
 
@@ -408,6 +409,7 @@ void app_update(App *a)
     } else {
         a->hover = app_item_at(a, a->mouse_x, a->mouse_y);
     }
+    app_overlay_update_drag(a);
 
     bool over_dialog = false;
     if (a->board_rename_active || a->board_delete_active) {

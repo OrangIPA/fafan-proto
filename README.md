@@ -30,6 +30,9 @@ to the same media time** for side-by-side comparison.
   their folder and they load as one video. Numbered frames are detected
   automatically; the default playback rate is 24 fps and can be changed with
   `FAFAN_SEQUENCE_FPS`.
+- **Overlay videos**: drag one video over another and release on `DO OVERLAY` to
+  stack and time-sync them. A collapsible panel controls each video's opacity
+  (softmaxed to 100% total) and mute state.
 - **Frame stepping** with `,` / `.` or `Alt+Left` / `Alt+Right`.
 - **Loop and mute** per clip, clickable in the hover HUD.
 - **Persistent audio badge**: every clip with an audio track gets a speaker
@@ -155,6 +158,11 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 | Left-drag empty canvas | Box selection |
 | `Shift` + left-drag empty | Box selection (adds to selection) |
 | Right-drag a video | Scrub by drag distance: the same mouse movement steps the same number of frames on every clip; release lands on the exact frame |
+| Left-drag a video over another | Overlay it and sync its time (release on `DO OVERLAY`) |
+| Right-click while holding over a video | Cancel the overlay |
+| Drag an overlay opacity slider | Change each video's opacity; sliders are softmaxed to total 100% |
+| Click `M` in an overlay row | Mute or unmute that video |
+| Click `<` / `>` in an overlay panel | Collapse or expand the panel |
 | Middle drag, right-drag outside a video | Pan the board |
 | Scroll | Zoom around the cursor |
 | `Ctrl` + scroll over an item | Resize that item |
@@ -169,6 +177,7 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 | `S` | Sync selected videos to the anchor's time |
 | `Shift` + `S` | Sync selected videos to 0:00 |
 | `U` | Unlink selected videos from their sync group |
+| `Shift` + `U` | Unoverlay selected videos |
 | `L` | Toggle loop |
 | `M` | Toggle mute |
 | `Delete` / `Backspace` | Remove selected items |
@@ -208,6 +217,24 @@ short clip reaches its end it holds its last frame while the rest of the group
 keeps playing. A looping clip loops on its own and does not rewind the whole
 group, so a short looping animatic cannot cut off a longer soundtrack.
 
+## Overlays
+
+Drag one video over another. The prompt immediately says `DO OVERLAY`; release
+the left button to stack the videos. Right-click or drag away from the target to
+cancel. Overlaying snaps the videos to the same rectangle and syncs their media
+time and play state, like pressing `S`. Adding another video to the group
+re-syncs the whole group to the new top video.
+
+A panel appears near an overlay stack with one row per video. The values are
+softmaxed so the opacities always sum to 100%; dragging one slider redistributes
+the others. Each row has an `M` mute button, and the `<` button collapses the
+panel to a small `>` arrow. The panel is drawn behind the videos so it does not
+cover them, and it is placed in free canvas space when possible. Click
+`UNOVERLAY`, or press `Shift` + `U`, to dissolve the group; the videos stay where
+they are and the top one is selected so it can be dragged off. Overlay groups,
+alignment, opacity and collapsed state are saved in the board. Sync the videos
+with `S` if you want to compare the same time.
+
 ## Boards
 
 Boards are small plain-text `.fafan` files kept in the app's `saves`
@@ -233,8 +260,9 @@ Nothing is embedded: every item is a reference to the media file on disk. A
 board stores:
 
 - media paths (relative to the board when possible, plus the absolute path),
-- canvas position, scale and stacking order,
+- canvas position, scale, size and stacking order,
 - per-clip loop and mute state, sync groups, current media time and the anchor,
+- overlay groups, their alignment and per-video opacity weights,
 - the current zoom and pan.
 
 On load, the relative path is tried first, then the absolute path. Missing
@@ -323,6 +351,7 @@ src/app_actions.c   selection, transport, sync groups, view
 src/app_boards.c    board file IO, autosave, board list
 src/app_board_ui.c  board dropdown/dialog geometry and interaction
 src/app_input.c     keyboard/mouse handling and event dispatch
+src/app_overlay.c   drag-to-overlay gesture, groups and opacity sliders
 src/app_selftest.c  screenshots and automated self test
 src/render.c        all drawing (items, HUD, help, drop overlay, grid)
 src/media.c         public media API and frame pump
@@ -375,6 +404,10 @@ src/util.c          paths, file timestamps, time formatting
   same way as for a movie. Their linear frames use the same sRGB conversion as
   still EXRs. Sequence fps defaults to 24; set `FAFAN_SEQUENCE_FPS` before
   loading to override it.
+- **Overlay stacks** are drawn bottom-to-top with per-layer alpha derived from
+  the softmax opacity weights. The bottom layer is opaque and each upper layer
+  uses the conditional alpha that produces the requested weight, so the
+  composite is fully opaque and the weights add up to 100%.
 - The renderer is plain `SDL_Renderer` (OpenGL on Linux, D3D on Windows). No
   GPU video decoding yet; textures are capped at 1920 px wide for videos and
   4096 px for stills.
@@ -389,6 +422,8 @@ src/util.c          paths, file timestamps, time formatting
   preceding keyframe; the decoded-frame cache makes repeat passes instant, but
   there is no disk cache or intraframe transcode yet.
 - No undo or video trimming yet.
+- There is no dedicated un-overlay action yet; deleting an overlaid video
+  removes it from its group.
 - Image sequences share one global playback rate (`FAFAN_SEQUENCE_FPS`, default
   24 fps); there is no per-sequence rate control in the UI yet.
 - Switching boards saves the current one first. Changes autosave automatically,

@@ -376,7 +376,11 @@ static void app_end_key(App *a, SDL_Keycode key, SDL_Keymod mod, bool repeat)
         break;
     case SDLK_U:
         if (!repeat) {
-            app_unsync_selected(a);
+            if (mod & SDL_KMOD_SHIFT) {
+                app_unoverlay_selected(a);
+            } else {
+                app_unsync_selected(a);
+            }
         }
         break;
     case SDLK_M:
@@ -499,6 +503,10 @@ void app_handle_event(App *a, const SDL_Event *event)
         a->mouse_x = mx;
         a->mouse_y = my;
         a->mouse_inside = true;
+        if (a->overlay_slider_drag) {
+            app_overlay_slider_drag_to(a, mx);
+            break;
+        }
         if (a->drag == DRAG_PAN) {
             a->pan_x = a->drag_pan_x + (mx - a->drag_mx);
             a->pan_y = a->drag_pan_y + (my - a->drag_my);
@@ -508,10 +516,13 @@ void app_handle_event(App *a, const SDL_Event *event)
         } else if (a->drag == DRAG_MOVE && a->drag_item) {
             float dx = (mx - a->drag_last_mx) / a->zoom;
             float dy = (my - a->drag_last_my) / a->zoom;
+            int overlay_group = a->drag_item->overlay_group;
             for (int i = 0; i < a->item_count; i++) {
-                if (a->items[i]->selected) {
-                    a->items[i]->x += dx;
-                    a->items[i]->y += dy;
+                MediaItem *m = a->items[i];
+                if (m->selected ||
+                    (overlay_group > 0 && m->overlay_group == overlay_group)) {
+                    m->x += dx;
+                    m->y += dy;
                 }
             }
             a->drag_last_mx = mx;
@@ -609,6 +620,9 @@ void app_handle_event(App *a, const SDL_Event *event)
                 break;
             }
             MediaItem *hit = app_item_at(a, mx, my);
+            if (!hit && app_overlay_slider_begin(a, mx, my)) {
+                break;
+            }
             if (hit) {
                 /* Refresh hover immediately: the stored hover is from the
                    previous frame and would hide HUD buttons for a fast
@@ -688,6 +702,7 @@ void app_handle_event(App *a, const SDL_Event *event)
                 }
                 a->anchor = hit;
                 app_begin_move(a, hit, mx, my);
+                app_overlay_begin_drag(a, hit);
             } else {
                 bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                 if (!shift) {
@@ -696,6 +711,10 @@ void app_handle_event(App *a, const SDL_Event *event)
                 app_begin_marquee(a, mx, my, shift);
             }
         } else if (event->button.button == SDL_BUTTON_RIGHT) {
+            if (a->drag == DRAG_MOVE && a->overlay_source) {
+                app_overlay_cancel_drag(a);
+                break;
+            }
             a->scrub_from_bar = false;
             MediaItem *hit = app_item_at(a, mx, my);
             if (hit && hit->is_video) {
@@ -711,9 +730,23 @@ void app_handle_event(App *a, const SDL_Event *event)
         break;
     }
     case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (event->button.button == SDL_BUTTON_LEFT && a->overlay_slider_drag) {
+            a->overlay_slider_drag = false;
+            break;
+        }
+        a->mouse_x = event->button.x;
+        a->mouse_y = event->button.y;
         if (event->button.button == SDL_BUTTON_LEFT ||
             event->button.button == SDL_BUTTON_MIDDLE ||
             event->button.button == SDL_BUTTON_RIGHT) {
+            if (event->button.button == SDL_BUTTON_LEFT && a->drag == DRAG_MOVE) {
+                app_overlay_update_drag(a);
+                if (a->overlay_source && a->overlay_target &&
+                    !a->overlay_cancelled) {
+                    app_overlay_apply(a, a->overlay_source, a->overlay_target);
+                }
+                app_overlay_clear_drag(a);
+            }
             if (a->drag == DRAG_MARQUEE) {
                 app_apply_marquee(a);
             } else if (a->drag == DRAG_SCRUB && a->drag_item && a->drag_item->is_video) {
@@ -770,7 +803,32 @@ void app_handle_event(App *a, const SDL_Event *event)
         SDL_Keymod mods = SDL_GetModState();
         if (mods & SDL_KMOD_CTRL) {
             MediaItem *hit = app_item_at(a, mx, my);
-            if (hit) {
+            if (hit && hit->overlay_group > 0) {
+                MediaItem *top = app_overlay_top_member(a, hit->overlay_group);
+                if (top) {
+                    float old_scale = top->scale;
+                    float ns =
+                        fafan_clampf(old_scale * expf(dy * 0.12f), 0.15f, 8.0f);
+                    if (fabsf(ns - old_scale) > 1e-4f) {
+                        SDL_FPoint c = app_screen_to_canvas(a, mx, my);
+                        float ratio = ns / old_scale;
+                        float nx = c.x - (c.x - top->x) * ratio;
+                        float ny = c.y - (c.y - top->y) * ratio;
+                        float nw = top->w * ratio;
+                        float nh = top->h * ratio;
+                        for (int i = 0; i < a->item_count; i++) {
+                            MediaItem *m = a->items[i];
+                            if (m->overlay_group == hit->overlay_group) {
+                                m->x = nx;
+                                m->y = ny;
+                                m->w = nw;
+                                m->h = nh;
+                            }
+                        }
+                        top->scale = ns;
+                    }
+                }
+            } else if (hit) {
                 float old_scale = hit->scale;
                 float ns = fafan_clampf(old_scale * expf(dy * 0.12f), 0.15f, 8.0f);
                 if (fabsf(ns - old_scale) > 1e-4f) {

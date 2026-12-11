@@ -526,6 +526,9 @@ void app_delete_selected(App *a)
                 a->drag_item = NULL;
                 a->drag = DRAG_NONE;
             }
+            if (m == a->overlay_source || m == a->overlay_target) {
+                app_overlay_clear_drag(a);
+            }
             media_close(m);
             removed++;
         } else {
@@ -534,6 +537,7 @@ void app_delete_selected(App *a)
     }
     a->item_count = w;
     if (removed > 0) {
+        app_overlay_normalize(a);
         app_prune_groups(a);
         if (!a->anchor) {
             for (int i = a->item_count - 1; i >= 0; i--) {

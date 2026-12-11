@@ -20,6 +20,9 @@ typedef struct MediaItem {
     char *name;       /* basename, ASCII-sanitized for the bitmap UI font */
     bool is_video;
     bool is_sequence; /* path is an image2 pattern loaded as a video */
+    int overlay_group;      /* 0 = standalone, else videos shown on top of each other */
+    float overlay_weight;   /* softmax logit within overlay_group */
+    bool overlay_collapsed; /* opacity panel collapsed to an arrow button */
     bool has_audio;   /* the file contains an audio stream (UI capability) */
     bool audio_ready; /* an SDL audio stream is bound and can actually play */
     bool muted;

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "app_internal.h"
 #include "util.h"
 
 #include <math.h>
@@ -529,6 +530,255 @@ static void render_item(App *a, MediaItem *m)
     }
 }
 
+static void render_overlay_group(App *a, int group)
+{
+    int count = app_overlay_members(a, group, NULL, 0);
+    if (count < 2) {
+        return;
+    }
+    MediaItem **members =
+        (MediaItem **)SDL_malloc((size_t)count * sizeof(MediaItem *));
+    float *weights = (float *)SDL_malloc((size_t)count * sizeof(float));
+    if (!members || !weights) {
+        SDL_free(members);
+        SDL_free(weights);
+        return;
+    }
+    app_overlay_members(a, group, members, count);
+    app_overlay_opacities(a, group, weights, count);
+
+    MediaItem *top = members[count - 1];
+    SDL_FRect r;
+    app_item_screen_rect(a, top, &r);
+    if (r.x > (float)a->win_w || r.y > (float)a->win_h ||
+        r.x + r.w < 0.0f || r.y + r.h < 0.0f) {
+        SDL_free(members);
+        SDL_free(weights);
+        return;
+    }
+
+    bool hovered = false;
+    bool selected = false;
+    for (int i = 0; i < count; i++) {
+        hovered = hovered || a->hover == members[i];
+        selected = selected || members[i]->selected;
+    }
+
+    if (r.w > 40.0f && r.h > 40.0f) {
+        fill_rect(a->renderer, (SDL_FRect){r.x + 7.0f, r.y + 7.0f, r.w, r.h},
+                  (SDL_Color){0, 0, 0, 70});
+        fill_rect(a->renderer, (SDL_FRect){r.x + 3.0f, r.y + 3.0f, r.w, r.h},
+                  (SDL_Color){0, 0, 0, 55});
+    }
+
+    float cumulative = 0.0f;
+    bool drew = false;
+    for (int i = 0; i < count; i++) {
+        MediaItem *m = members[i];
+        cumulative += weights[i];
+        float alpha = cumulative > 1e-6f ? weights[i] / cumulative : 0.0f;
+        if (!m->texture) {
+            continue;
+        }
+        SDL_SetTextureBlendMode(m->texture, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureAlphaMod(
+            m->texture, (Uint8)lroundf(fafan_clampf(alpha, 0.0f, 1.0f) * 255.0f));
+        SDL_RenderTexture(a->renderer, m->texture, NULL, &r);
+        SDL_SetTextureAlphaMod(m->texture, 255);
+        drew = true;
+    }
+
+    if (!drew) {
+        fill_rect(a->renderer, r, (SDL_Color){31, 31, 38, 255});
+        stroke_rect(a->renderer, r, COL_PANEL_BORDER, 2.0f);
+        char namebuf[128];
+        truncate_text(a->font_ui, top->name, r.w - 24.0f, namebuf, sizeof(namebuf));
+        draw_text(a->renderer, a->font_ui, namebuf, r.x + 12.0f, r.y + 12.0f,
+                  COL_TEXT);
+    }
+
+    if (hovered && !selected) {
+        stroke_rect(a->renderer,
+                    (SDL_FRect){r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f},
+                    with_alpha(COL_TEXT, 110), 1.0f);
+    }
+    if (selected) {
+        stroke_rect(a->renderer,
+                    (SDL_FRect){r.x - 2.0f, r.y - 2.0f, r.w + 4.0f, r.h + 4.0f},
+                    COL_ACCENT, 2.0f);
+    }
+    if (top->sync_group > 0 && app_group_size(a, top->sync_group) >= 2) {
+        SDL_Color gc = app_group_color(top->sync_group);
+        stroke_rect(a->renderer,
+                    (SDL_FRect){r.x - 5.0f, r.y - 5.0f, r.w + 10.0f, r.h + 10.0f},
+                    gc, 3.0f);
+    }
+
+    if (top->is_video) {
+        bool hud_visible = app_item_hud_visible(a, top);
+        render_video_hud(a, top, r, hud_visible);
+        SDL_FRect audio_badge;
+        if (app_item_audio_badge_rect(a, top, &audio_badge)) {
+            draw_mute_badge(a, audio_badge, !top->muted && top->audio_ready);
+        }
+    }
+
+    SDL_free(members);
+    SDL_free(weights);
+}
+
+static void render_overlay_panels(App *a)
+{
+    for (int i = a->item_count - 1; i >= 0; i--) {
+        MediaItem *m = a->items[i];
+        if (m->overlay_group <= 0 || !app_overlay_is_top_member(a, m)) {
+            continue;
+        }
+        int group = m->overlay_group;
+        int count = app_overlay_members(a, group, NULL, 0);
+        if (count < 2) {
+            continue;
+        }
+        if (m->overlay_collapsed) {
+            SDL_FRect arrow;
+            if (app_overlay_collapsed_rect(a, group, &arrow)) {
+                fill_rect(a->renderer, arrow, (SDL_Color){20, 20, 26, 244});
+                stroke_rect(a->renderer, arrow, with_alpha(COL_TEAL, 170), 1.0f);
+                draw_text_centered(a->renderer, a->font_ui, ">",
+                                   arrow.x + arrow.w * 0.5f, arrow.y + 3.0f,
+                                   COL_TEAL);
+            }
+            continue;
+        }
+        SDL_FRect panel;
+        if (!app_overlay_panel_rect(a, group, &panel)) {
+            continue;
+        }
+        MediaItem **members =
+            (MediaItem **)SDL_malloc((size_t)count * sizeof(MediaItem *));
+        float *weights = (float *)SDL_malloc((size_t)count * sizeof(float));
+        if (!members || !weights) {
+            SDL_free(members);
+            SDL_free(weights);
+            continue;
+        }
+        app_overlay_members(a, group, members, count);
+        app_overlay_opacities(a, group, weights, count);
+
+        fill_rect(a->renderer, panel, (SDL_Color){20, 20, 26, 244});
+        stroke_rect(a->renderer, panel, with_alpha(COL_TEAL, 170), 1.0f);
+
+        SDL_FRect collapse;
+        if (app_overlay_collapse_rect(a, group, &collapse)) {
+            fill_rect(a->renderer, collapse, with_alpha(COL_TEAL, 18));
+            stroke_rect(a->renderer, collapse, with_alpha(COL_TEAL, 110), 1.0f);
+            draw_text_centered(a->renderer, a->font_ui, "<",
+                               collapse.x + collapse.w * 0.5f, collapse.y,
+                               COL_TEAL);
+        }
+
+        char title[32];
+        SDL_snprintf(title, sizeof(title), "OVERLAY %d", count);
+        draw_text(a->renderer, a->font_ui, title, panel.x + 28.0f,
+                  panel.y + 4.0f, COL_TEAL);
+
+        SDL_FRect close;
+        if (app_overlay_close_rect(a, group, &close)) {
+            fill_rect(a->renderer, close, with_alpha(COL_TEAL, 24));
+            stroke_rect(a->renderer, close, with_alpha(COL_TEAL, 130), 1.0f);
+            draw_text_centered(a->renderer, a->font_small, "UNOVERLAY",
+                               close.x + close.w * 0.5f, close.y + 4.0f,
+                               COL_TEAL);
+        }
+
+        for (int k = 0; k < count; k++) {
+            SDL_FRect row, track;
+            if (!app_overlay_slider_rect(a, group, k, &row, &track)) {
+                continue;
+            }
+            bool active = a->overlay_slider_drag &&
+                          a->overlay_slider_group == group &&
+                          a->overlay_slider_index == k;
+            if (active) {
+                fill_rect(a->renderer,
+                          (SDL_FRect){row.x - 4.0f, row.y, row.w + 8.0f, row.h},
+                          with_alpha(COL_TEAL, 22));
+            }
+
+            char label[128];
+            truncate_text(a->font_small, members[k]->name, 94.0f, label,
+                          sizeof(label));
+            draw_text(a->renderer, a->font_small, label, row.x,
+                      row.y + 9.0f, COL_MUTED);
+
+            SDL_FRect mute;
+            if (app_overlay_mute_rect(a, group, k, &mute)) {
+                draw_chip(a, mute, "M",
+                          members[k]->has_audio && !members[k]->muted &&
+                              members[k]->audio_ready,
+                          COL_ACCENT);
+            }
+
+            fill_rect(a->renderer, track, COL_TRACK);
+            float p = fafan_clampf(weights[k], 0.0f, 1.0f);
+            fill_rect(a->renderer,
+                      (SDL_FRect){track.x, track.y, track.w * p, track.h},
+                      COL_TEAL);
+            float knob_x = track.x + track.w * p;
+            fill_rect(a->renderer,
+                      (SDL_FRect){knob_x - 2.0f, track.y - 5.0f, 4.0f,
+                                  track.h + 10.0f},
+                      COL_TEXT);
+
+            char pct[16];
+            SDL_snprintf(pct, sizeof(pct), "%d%%",
+                         (int)lroundf(p * 100.0f));
+            draw_text_right(a->renderer, a->font_ui, pct,
+                            row.x + row.w, row.y + 4.0f,
+                            active ? COL_TEXT : COL_MUTED);
+        }
+        SDL_free(members);
+        SDL_free(weights);
+    }
+}
+
+static void render_overlay_prompt(App *a)
+{
+    if (a->drag != DRAG_MOVE || !a->overlay_source || !a->overlay_target ||
+        a->overlay_cancelled) {
+        return;
+    }
+    MediaItem *target = a->overlay_target;
+    SDL_FRect tr;
+    app_item_screen_rect(a, target, &tr);
+
+    stroke_rect(a->renderer,
+                (SDL_FRect){tr.x - 3.0f, tr.y - 3.0f, tr.w + 6.0f, tr.h + 6.0f},
+                COL_TEAL, 3.0f);
+
+    const char *msg = "OVERLAY";
+    const char *hint = "release left click / right click cancels";
+    float tw = (float)font_width(a->font_ui, msg);
+    float hw = (float)font_width(a->font_small, hint);
+    float w = fmaxf(fmaxf(tw, hw) + 36.0f, 240.0f);
+    float h = 50.0f;
+    float x = tr.x + tr.w * 0.5f - w * 0.5f;
+    float y = tr.y - h - 14.0f;
+    if (y < 48.0f) {
+        y = tr.y + 14.0f;
+    }
+    x = fafan_clampf(x, 8.0f, fmaxf(8.0f, (float)a->win_w - w - 8.0f));
+    y = fafan_clampf(y, 48.0f, fmaxf(48.0f, (float)a->win_h - 40.0f - h));
+
+    fill_rect(a->renderer, (SDL_FRect){x, y, w, h},
+              (SDL_Color){20, 20, 26, 246});
+    stroke_rect(a->renderer, (SDL_FRect){x, y, w, h}, COL_TEAL, 2.0f);
+    draw_text_centered(a->renderer, a->font_ui, msg, x + w * 0.5f, y + 8.0f,
+                       COL_TEAL);
+    draw_text_centered(a->renderer, a->font_small, hint, x + w * 0.5f,
+                       y + 30.0f, COL_MUTED);
+}
+
 static void render_empty_state(App *a)
 {
     if (a->item_count > 0) {
@@ -912,15 +1162,15 @@ static void render_help(App *a)
     y += lh + 2.0f;
     help_line2(a, col1, y, "drag item", "move selection", key_off);
     y += lh;
+    help_line2(a, col1, y, "drag over", "do overlay + sync", key_off);
+    y += lh;
     help_line2(a, col1, y, "drag empty", "box select", key_off);
     y += lh;
     help_line2(a, col1, y, "right + video", "scrub frames", key_off);
     y += lh;
     help_line2(a, col1, y, "middle / right", "pan (outside video)", key_off);
     y += lh;
-    help_line2(a, col1, y, "scroll", "zoom at cursor", key_off);
-    y += lh;
-    help_line2(a, col1, y, "ctrl + scroll", "resize item", key_off);
+    help_line2(a, col1, y, "scroll", "zoom (ctrl: resize)", key_off);
     y += lh;
     help_line2(a, col1, y, "double click", "play / pause", key_off);
     y += lh;
@@ -978,7 +1228,7 @@ static void render_help(App *a)
     y += lh;
     help_line2(a, col2, y, "shift + S", "sync to 0:00", key_off);
     y += lh;
-    help_line2(a, col2, y, "U", "unlink selected", key_off);
+    help_line2(a, col2, y, "U / shift+U", "unsync / unoverlay", key_off);
     y += lh;
     help_line2(a, col2, y, "L  /  M", "loop / mute", key_off);
     y += lh + 8.0f;
@@ -1099,20 +1349,37 @@ void app_render(App *a)
 
     draw_grid(a);
     for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (!app_overlay_is_top_member(a, m)) {
+            continue;
+        }
         SDL_FRect r;
-        app_item_screen_rect(a, a->items[i], &r);
-        render_video_title(a, a->items[i], r);
+        app_item_screen_rect(a, m, &r);
+        render_video_title(a, m, r);
+    }
+    render_overlay_panels(a);
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->overlay_group > 0) {
+            if (app_overlay_is_top_member(a, m)) {
+                render_overlay_group(a, m->overlay_group);
+            }
+            continue;
+        }
+        render_item(a, m);
     }
     for (int i = 0; i < a->item_count; i++) {
-        render_item(a, a->items[i]);
-    }
-    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (!app_overlay_is_top_member(a, m)) {
+            continue;
+        }
         SDL_FRect r;
-        app_item_screen_rect(a, a->items[i], &r);
-        if (a->items[i]->sync_group > 0) {
-            render_sync_badge(a, a->items[i], r);
+        app_item_screen_rect(a, m, &r);
+        if (m->sync_group > 0) {
+            render_sync_badge(a, m, r);
         }
     }
+    render_overlay_prompt(a);
 
     render_empty_state(a);
     render_marquee(a);

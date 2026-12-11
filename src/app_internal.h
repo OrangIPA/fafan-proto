@@ -37,6 +37,30 @@ void app_prune_groups(App *a);
 void app_set_targets_playing(App *a, MediaItem **targets, int n, bool playing);
 void app_seek_group_to(App *a, MediaItem *item, double target, bool preview);
 void app_seek_group_to_frame(App *a, MediaItem *item, double target);
+
+/* Overlay groups (videos stacked with softmaxed opacity). */
+int app_overlay_members(const App *a, int group, MediaItem **out, int max);
+MediaItem *app_overlay_top_member(const App *a, int group);
+bool app_overlay_is_top_member(const App *a, const MediaItem *item);
+int app_overlay_opacities(const App *a, int group, float *out, int max);
+void app_overlay_sync_rect(App *a, int group);
+void app_overlay_normalize(App *a);
+bool app_overlay_apply(App *a, MediaItem *source, MediaItem *target);
+void app_overlay_begin_drag(App *a, MediaItem *source);
+void app_overlay_update_drag(App *a);
+void app_overlay_cancel_drag(App *a);
+void app_overlay_clear_drag(App *a);
+void app_unoverlay_selected(App *a);
+bool app_overlay_panel_rect(const App *a, int group, SDL_FRect *out);
+bool app_overlay_close_rect(const App *a, int group, SDL_FRect *out);
+bool app_overlay_slider_rect(const App *a, int group, int index,
+                             SDL_FRect *row, SDL_FRect *track);
+bool app_overlay_mute_rect(const App *a, int group, int index, SDL_FRect *out);
+bool app_overlay_collapsed_rect(const App *a, int group, SDL_FRect *out);
+bool app_overlay_collapse_rect(const App *a, int group, SDL_FRect *out);
+void app_overlay_toggle_collapsed(App *a, int group);
+bool app_overlay_slider_begin(App *a, float x, float y);
+void app_overlay_slider_drag_to(App *a, float x);
 void app_update_clocks(App *a);
 
 /* Board storage. */

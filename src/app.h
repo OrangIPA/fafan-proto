@@ -63,6 +63,7 @@ typedef struct App {
     MediaItem **items;
     int item_count;
     int item_cap;
+    int next_overlay_group;
 
     /* Camera: screen = canvas * zoom + pan, logical pixels */
     float zoom;
@@ -101,6 +102,14 @@ typedef struct App {
     double scrub_start_time;
     float scrub_start_mx;
     bool scrub_exact_sent;
+
+    /* Drag-to-overlay gesture and opacity sliders. */
+    MediaItem *overlay_source;
+    MediaItem *overlay_target;
+    bool overlay_cancelled;
+    bool overlay_slider_drag;
+    int overlay_slider_group;
+    int overlay_slider_index;
 
     /* Drag & drop overlay + debounce batch */
     bool drop_active;

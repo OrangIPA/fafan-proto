@@ -104,6 +104,7 @@ add_executable(fafan
     src/app_boards.c
     src/app_board_ui.c
     src/app_input.c
+    src/app_overlay.c
     src/app_selftest.c
     src/render.c
     src/media.c

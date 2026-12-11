@@ -27,6 +27,9 @@ void app_clear_board(App *a)
     a->drag_moved = false;
     a->scrub_from_bar = false;
     a->next_group_id = 1;
+    a->next_overlay_group = 1;
+    a->overlay_slider_drag = false;
+    app_overlay_clear_drag(a);
     a->board_path[0] = '\0';
     a->autosave_signature = app_board_signature(a);
     a->autosave_pending = false;
@@ -119,6 +122,11 @@ static uint64_t app_board_signature(const App *a)
         h = board_hash_float(h, m->x);
         h = board_hash_float(h, m->y);
         h = board_hash_float(h, m->scale);
+        h = board_hash_float(h, m->w);
+        h = board_hash_float(h, m->h);
+        h = board_hash_u64(h, (uint64_t)(m->overlay_group < 0 ? 0 : m->overlay_group));
+        h = board_hash_float(h, m->overlay_weight);
+        h = board_hash_u64(h, m->overlay_collapsed ? 1u : 0u);
         h = board_hash_u64(h, m->loop ? 1u : 0u);
         h = board_hash_u64(h, m->muted ? 1u : 0u);
         h = board_hash_u64(h, (uint64_t)(m->sync_group < 0 ? 0 : m->sync_group));
@@ -174,10 +182,13 @@ static bool app_save_board_ex(App *a, const char *path, bool notify)
         fafan_path_absolute(m->path, abs, sizeof(abs));
         path_relative_to_dir(board_dir, abs, rel, sizeof(rel));
         if (SDL_IOprintf(io,
-                         "item %.6f %.6f %.6f %d %d %d %d %.6f\t%s\t%s\n",
+                         "item %.6f %.6f %.6f %d %d %d %d %.6f\t%s\t%s\t%d %.6f %.6f %.6f %d\n",
                          (double)m->x, (double)m->y, (double)m->scale,
                          m->loop ? 1 : 0, m->muted ? 1 : 0, m->sync_group,
-                         m == a->anchor ? 1 : 0, m->time, rel, abs) == 0) {
+                         m == a->anchor ? 1 : 0, m->time, rel, abs,
+                         m->overlay_group, (double)m->overlay_weight,
+                         (double)m->w, (double)m->h,
+                         m->overlay_collapsed ? 1 : 0) == 0) {
             ok = false;
         }
     }
@@ -354,6 +365,7 @@ bool app_load_board(App *a, const char *path)
             }
         }
         const char *tab = strchr(rest, '\t');
+        const char *extra = tab ? strchr(tab + 1, '\t') : NULL;
         char rel[BOARD_PATH_CAP];
         char abs[BOARD_PATH_CAP];
         rel[0] = '\0';
@@ -365,9 +377,24 @@ bool app_load_board(App *a, const char *path)
             }
             memcpy(rel, rest, rel_len);
             rel[rel_len] = '\0';
-            fafan_strlcpy(abs, tab + 1, sizeof(abs));
+            size_t abs_len = extra ? (size_t)(extra - (tab + 1)) : strlen(tab + 1);
+            if (abs_len >= sizeof(abs)) {
+                abs_len = sizeof(abs) - 1;
+            }
+            memcpy(abs, tab + 1, abs_len);
+            abs[abs_len] = '\0';
         } else {
             fafan_strlcpy(abs, rest, sizeof(abs));
+        }
+
+        int overlay_group = 0;
+        int overlay_collapsed = 0;
+        double overlay_weight = 0.0;
+        double overlay_w = 0.0;
+        double overlay_h = 0.0;
+        if (extra) {
+            sscanf(extra + 1, "%d %lf %lf %lf %d", &overlay_group,
+                   &overlay_weight, &overlay_w, &overlay_h, &overlay_collapsed);
         }
 
         char resolved[BOARD_PATH_CAP];
@@ -412,6 +439,14 @@ bool app_load_board(App *a, const char *path)
         m->scale = sc;
         m->w = m->base_w * sc;
         m->h = m->base_h * sc;
+        m->overlay_group = overlay_group > 0 ? overlay_group : 0;
+        m->overlay_weight =
+            (float)fafan_clampd(overlay_weight, -12.0, 12.0);
+        m->overlay_collapsed = overlay_collapsed != 0;
+        if (m->overlay_group > 0 && overlay_w > 0.0 && overlay_h > 0.0) {
+            m->w = (float)overlay_w;
+            m->h = (float)overlay_h;
+        }
         m->loop = loop != 0;
         m->muted = muted != 0;
         m->sync_group = group > 0 ? group : 0;
@@ -441,6 +476,7 @@ bool app_load_board(App *a, const char *path)
     }
     SDL_free(data);
 
+    app_overlay_normalize(a);
     app_prune_groups(a);
     app_clear_selection(a);
     a->anchor = anchor_item;
@@ -448,6 +484,8 @@ bool app_load_board(App *a, const char *path)
     a->drag = DRAG_NONE;
     a->drag_item = NULL;
     a->scrub_from_bar = false;
+    a->overlay_slider_drag = false;
+    app_overlay_clear_drag(a);
 
     if (have_view && fafan_isfinite(view_zoom) && fafan_isfinite(view_pan_x) &&
         fafan_isfinite(view_pan_y)) {
