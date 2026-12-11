@@ -58,6 +58,25 @@ static void test_key(App *a, SDL_Keycode key, SDL_Keymod mod)
     app_handle_event(a, &e);
 }
 
+static void test_click(App *a, float x, float y)
+{
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = true;
+    e.button.clicks = 1;
+    e.button.x = x;
+    e.button.y = y;
+    app_handle_event(a, &e);
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = x;
+    e.button.y = y;
+    app_handle_event(a, &e);
+}
+
 static void test_frame(App *a, int delay_ms);
 
 static bool test_mouse(App *a, MediaItem *item)
@@ -610,6 +629,18 @@ bool app_run_selftest(App *a, const char *screenshot_path)
     test_append(summary, sizeof(summary), &used, "items=%d videos=%d", a->item_count,
                 video_count);
 
+    if (!fafan_version_is_newer("v0.0.2", "0.0.1") ||
+        !fafan_version_is_newer("1.0.0", "0.99.99") ||
+        fafan_version_is_newer("0.0.1", "0.0.1") ||
+        fafan_version_is_newer("0.0.1", "0.0.2") ||
+        fafan_version_is_newer("banana", "0.0.1") ||
+        !fafan_version_is_newer("v1.2.3", "1.2.2")) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: version comparison");
+        return false;
+    }
+    test_append(summary, sizeof(summary), &used, " | update=ok");
+
     uint64_t deadline = SDL_GetTicksNS() + fafan_seconds_to_ns(8.0);
     bool all_ready = false;
     int frames = 0;
@@ -997,6 +1028,43 @@ bool app_run_selftest(App *a, const char *screenshot_path)
         }
         test_append(summary, sizeof(summary), &used, " | unoverlay=ok");
     }
+
+    /* Update alert: the floating button opens the dialog, Esc closes it, and
+       Later dismisses it without losing the button. */
+    a->update_available = true;
+    a->update_popup_open = false;
+    fafan_strlcpy(a->update_version, "9.9.9", sizeof(a->update_version));
+    fafan_strlcpy(a->update_url, "https://github.com/OrangIPA/fafan-proto/releases",
+                  sizeof(a->update_url));
+    test_frame(a, 0);
+    SDL_FRect update_button;
+    app_update_button_rect(a, &update_button);
+    test_click(a, update_button.x + update_button.w * 0.5f,
+               update_button.y + update_button.h * 0.5f);
+    test_frame(a, 0);
+    bool update_ok = a->update_popup_open;
+    if (update_ok) {
+        test_key(a, SDLK_ESCAPE, SDL_KMOD_NONE);
+        update_ok = !a->update_popup_open;
+    }
+    if (update_ok) {
+        a->update_popup_open = true;
+        SDL_FRect later;
+        app_update_later_rect(a, &later);
+        test_click(a, later.x + later.w * 0.5f, later.y + later.h * 0.5f);
+        update_ok = !a->update_popup_open && a->update_available;
+    }
+    a->update_available = false;
+    a->update_popup_open = false;
+    a->update_version[0] = '\0';
+    a->update_url[0] = '\0';
+    test_frame(a, 0);
+    if (!update_ok) {
+        SDL_snprintf(a->test_summary, sizeof(a->test_summary),
+                     "FAIL: update alert interaction. %s", summary);
+        return false;
+    }
+    test_append(summary, sizeof(summary), &used, " | update_ui=ok");
 
     test_append(summary, sizeof(summary), &used, " | PASS");
     fafan_strlcpy(a->test_summary, summary, sizeof(a->test_summary));

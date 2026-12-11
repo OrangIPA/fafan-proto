@@ -296,6 +296,9 @@ static void app_end_key(App *a, SDL_Keycode key, SDL_Keymod mod, bool repeat)
         app_delete_key(a, key, repeat);
         return;
     }
+    if (app_update_popup_key(a, key, repeat)) {
+        return;
+    }
     if (a->show_help) {
         if (key == SDLK_H || key == SDLK_ESCAPE || key == SDLK_F1) {
             a->show_help = false;
@@ -586,6 +589,12 @@ void app_handle_event(App *a, const SDL_Event *event)
         a->mouse_x = mx;
         a->mouse_y = my;
         a->mouse_inside = true;
+        if (a->update_popup_open) {
+            if (event->button.button == SDL_BUTTON_LEFT) {
+                app_update_dialog_click(a, mx, my);
+            }
+            break;
+        }
         if (a->board_rename_active || a->board_delete_active) {
             if (event->button.button == SDL_BUTTON_LEFT) {
                 app_board_dialog_click(a, mx, my);
@@ -612,6 +621,14 @@ void app_handle_event(App *a, const SDL_Event *event)
                     break;
                 }
                 break;
+            }
+            if (a->update_available) {
+                SDL_FRect update_button;
+                app_update_button_rect(a, &update_button);
+                if (app_point_in_rect(mx, my, &update_button)) {
+                    a->update_popup_open = true;
+                    break;
+                }
             }
             if (app_point_in_rect(mx, my, &board_button)) {
                 app_refresh_boards(a);
@@ -774,7 +791,8 @@ void app_handle_event(App *a, const SDL_Event *event)
         }
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
-        if (a->board_rename_active || a->board_delete_active) {
+        if (a->board_rename_active || a->board_delete_active ||
+            a->update_popup_open) {
             break;
         }
         float mx = event->wheel.mouse_x;

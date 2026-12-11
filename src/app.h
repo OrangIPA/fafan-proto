@@ -163,6 +163,19 @@ typedef struct App {
     bool quit;
     bool vsync;
 
+    /* New-version check. The worker writes the result fields under update_mu;
+       update_available/update_popup_open are main-thread only. */
+    SDL_Thread *update_thread;
+    SDL_Mutex *update_mu;
+    bool update_started;
+    bool update_result_ready;
+    bool update_result_available;
+    bool update_consumed;
+    bool update_available;
+    bool update_popup_open;
+    char update_version[32];
+    char update_url[512];
+
     /* --test */
     char test_summary[1024];
     bool test_passed;
@@ -242,6 +255,10 @@ void app_toggle_fullscreen(App *a);
 bool app_save_screenshot(App *a, const char *path);
 void app_save_screenshot_dialog(App *a);
 bool app_run_selftest(App *a, const char *screenshot_path);
+
+/* Starts a one-shot background check for a newer GitHub release. Safe to call
+   once after app_init; failures are silent so offline starts are unaffected. */
+void app_check_for_updates(App *a);
 
 /* Board files store media by path (plus layout, sync, mute/loop and time),
    not embedded data. Saves to path; returns false and leaves the board

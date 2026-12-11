@@ -106,6 +106,7 @@ add_executable(fafan
     src/app_input.c
     src/app_overlay.c
     src/app_selftest.c
+    src/app_update.c
     src/render.c
     src/media.c
     src/media_decode.c

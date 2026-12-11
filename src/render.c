@@ -1107,6 +1107,9 @@ static void render_drop_overlay(App *a)
 
 static void render_toast(App *a)
 {
+    if (a->update_popup_open) {
+        return;
+    }
     if (!a->toast[0] || a->now_ns >= a->toast_until_ns) {
         return;
     }
@@ -1118,8 +1121,13 @@ static void render_toast(App *a)
     char text[512];
     truncate_text(a->font_ui, a->toast, (float)a->win_w - 120.0f, text, sizeof(text));
     float tw = (float)font_width(a->font_ui, text);
-    SDL_FRect box = {(float)a->win_w * 0.5f - (tw + 36.0f) * 0.5f,
-                     (float)a->win_h - 78.0f, tw + 36.0f, 36.0f};
+    float toast_y = (float)a->win_h - 78.0f;
+    if (a->update_available && !a->update_popup_open) {
+        /* Keep the update button in the bottom-right corner clear. */
+        toast_y -= 42.0f;
+    }
+    SDL_FRect box = {(float)a->win_w * 0.5f - (tw + 36.0f) * 0.5f, toast_y,
+                     tw + 36.0f, 36.0f};
     fill_rect(a->renderer, box, with_alpha((SDL_Color){22, 22, 28, 242}, alpha));
     stroke_rect(a->renderer, box, with_alpha(COL_PANEL_BORDER, alpha), 1.0f);
     font_draw_alpha(a->renderer, a->font_ui, text, box.x + 18.0f, box.y + 10.0f, COL_TEXT,
@@ -1342,6 +1350,85 @@ static void render_board_dialogs(App *a)
                        ok_hovered);
 }
 
+static void render_update_button(App *a)
+{
+    if (!a->update_available || a->update_popup_open) {
+        return;
+    }
+    SDL_FRect button;
+    app_update_button_rect(a, &button);
+    if (button.w < 40.0f) {
+        return;
+    }
+    bool hovered = a->mouse_inside && point_in_rect(a->mouse_x, a->mouse_y, &button);
+    fill_rect(a->renderer, button,
+              with_alpha(COL_ACCENT, hovered ? 62 : 34));
+    stroke_rect(a->renderer, button,
+                hovered ? COL_ACCENT : with_alpha(COL_ACCENT, 190), 1.0f);
+
+    char label[64];
+    app_update_button_label(a, label, sizeof(label));
+    char shown[64];
+    truncate_text(a->font_ui, label, button.w - 20.0f, shown, sizeof(shown));
+    float tw = (float)font_width(a->font_ui, shown);
+    draw_text(a->renderer, a->font_ui, shown,
+              button.x + (button.w - tw) * 0.5f, button.y + 9.0f, COL_ACCENT);
+}
+
+static void render_update_dialog(App *a)
+{
+    if (!a->update_popup_open) {
+        return;
+    }
+
+    fill_rect(a->renderer, (SDL_FRect){0, 0, (float)a->win_w, (float)a->win_h},
+              (SDL_Color){0, 0, 0, 170});
+
+    SDL_FRect dialog;
+    app_update_dialog_rect(a, &dialog);
+    fill_rect(a->renderer, (SDL_FRect){dialog.x + 5.0f, dialog.y + 7.0f, dialog.w,
+                                       dialog.h},
+              (SDL_Color){0, 0, 0, 100});
+    draw_panel(a->renderer, dialog, (SDL_Color){22, 22, 28, 252}, COL_PANEL_BORDER);
+
+    char title[64];
+    truncate_text(a->font_big, "Update available", dialog.w - 40.0f, title,
+                  sizeof(title));
+    draw_text(a->renderer, a->font_big, title, dialog.x + 20.0f,
+              dialog.y + 14.0f, COL_ACCENT);
+
+    char line[128];
+    SDL_snprintf(line, sizeof(line), "fafan %s is available.",
+                 a->update_version[0] ? a->update_version : "new version");
+    char shown[128];
+    truncate_text(a->font_ui, line, dialog.w - 40.0f, shown, sizeof(shown));
+    draw_text(a->renderer, a->font_ui, shown, dialog.x + 20.0f, dialog.y + 56.0f,
+              COL_TEXT);
+
+    draw_text(a->renderer, a->font_ui,
+              "You are running fafan " FAFAN_VERSION ".",
+              dialog.x + 20.0f, dialog.y + 84.0f, COL_MUTED);
+    truncate_text(a->font_ui, "Download the latest build from GitHub.",
+                  dialog.w - 40.0f, shown, sizeof(shown));
+    draw_text(a->renderer, a->font_ui, shown, dialog.x + 20.0f, dialog.y + 112.0f,
+              COL_DIM);
+    truncate_text(a->font_small, "github.com/OrangIPA/fafan-proto",
+                  dialog.w - 40.0f, shown, sizeof(shown));
+    draw_text(a->renderer, a->font_small, shown, dialog.x + 20.0f,
+              dialog.y + 140.0f, COL_DIM);
+
+    SDL_FRect download, later;
+    app_update_download_rect(a, &download);
+    app_update_later_rect(a, &later);
+    bool download_hovered = a->mouse_inside &&
+                            point_in_rect(a->mouse_x, a->mouse_y, &download);
+    bool later_hovered = a->mouse_inside &&
+                         point_in_rect(a->mouse_x, a->mouse_y, &later);
+    draw_dialog_button(a, later, "Later", COL_MUTED, false, later_hovered);
+    draw_dialog_button(a, download, "Download", COL_ACCENT, true,
+                       download_hovered);
+}
+
 void app_render(App *a)
 {
     SDL_SetRenderDrawColor(a->renderer, COL_BG.r, COL_BG.g, COL_BG.b, 255);
@@ -1386,8 +1473,10 @@ void app_render(App *a)
     render_drop_overlay(a);
     render_bars(a);
     render_board_ui(a);
+    render_update_button(a);
     render_help(a);
     render_board_dialogs(a);
+    render_update_dialog(a);
     render_toast(a);
 
     if (a->screenshot_pending) {

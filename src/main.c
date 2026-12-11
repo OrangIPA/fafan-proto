@@ -109,6 +109,12 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    /* Best-effort background check; it never blocks startup or fails loudly.
+       The self test must stay offline and deterministic. */
+    if (!test_mode) {
+        app_check_for_updates(&app);
+    }
+
     if (test_mode || screenshot) {
         if (file_count > 0) {
             app_add_paths(&app, files, file_count, (float)app.win_w * 0.5f,

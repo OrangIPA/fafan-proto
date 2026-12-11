@@ -288,6 +288,7 @@ bool app_init(App *a, int width, int height, bool fullscreen)
 
 void app_shutdown(App *a)
 {
+    app_update_shutdown(a);
     app_autosave_update(a, true);
     a->autosave_pending = false;
     a->board_path[0] = '\0';
@@ -347,6 +348,7 @@ void app_shutdown(App *a)
 void app_update(App *a)
 {
     a->now_ns = SDL_GetTicksNS();
+    app_update_poll(a);
 
     /* If the system had no audio device when the app started (or the device
        arrived late), keep trying so loading/playing a clip picks it up. */
@@ -421,6 +423,21 @@ void app_update(App *a)
                        app_point_in_rect(a->mouse_x, a->mouse_y, &cancel));
     }
 
+    bool over_update = false;
+    if (a->update_popup_open) {
+        SDL_FRect download, later;
+        app_update_download_rect(a, &download);
+        app_update_later_rect(a, &later);
+        over_update = a->mouse_inside &&
+                      (app_point_in_rect(a->mouse_x, a->mouse_y, &download) ||
+                       app_point_in_rect(a->mouse_x, a->mouse_y, &later));
+    } else if (a->update_available) {
+        SDL_FRect update_button;
+        app_update_button_rect(a, &update_button);
+        over_update = a->mouse_inside &&
+                      app_point_in_rect(a->mouse_x, a->mouse_y, &update_button);
+    }
+
     SDL_FRect board_button;
     app_board_button_rect(a, &board_button);
     bool over_board = a->mouse_inside && app_point_in_rect(a->mouse_x, a->mouse_y, &board_button);
@@ -431,7 +448,7 @@ void app_update(App *a)
     }
 
     SDL_Cursor *want = a->cursor_default;
-    if (over_dialog || over_board) {
+    if (over_update || over_dialog || over_board) {
         want = a->cursor_hand;
     } else if (a->drag == DRAG_PAN || a->drag == DRAG_MOVE) {
         want = a->cursor_move;

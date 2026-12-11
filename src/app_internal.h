@@ -69,6 +69,19 @@ void app_autosave_update(App *a, bool force);
 bool app_select_board(App *a, const char *path);
 void app_clear_board(App *a);
 
+/* New-version check and its popup / floating button. */
+void app_update_poll(App *a);
+void app_update_shutdown(App *a);
+void app_update_button_rect(const App *a, SDL_FRect *out);
+void app_update_button_label(const App *a, char *buf, size_t buflen);
+void app_update_dialog_rect(const App *a, SDL_FRect *out);
+void app_update_download_rect(const App *a, SDL_FRect *out);
+void app_update_later_rect(const App *a, SDL_FRect *out);
+void app_update_dialog_click(App *a, float mx, float my);
+bool app_update_popup_key(App *a, SDL_Keycode key, bool repeat);
+void app_update_open_release_page(App *a);
+bool fafan_version_is_newer(const char *candidate, const char *current);
+
 /* Board dropdown and dialog interaction. */
 void app_board_menu_click(App *a, float mx, float my);
 void app_board_dialog_click(App *a, float mx, float my);

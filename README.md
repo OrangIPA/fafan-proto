@@ -47,6 +47,11 @@ to the same media time** for side-by-side comparison.
   opens when the app starts without files.
 - **Animation-review scrub bar**: per-frame tick marks, current/total frame
   counter, and scrubbing that snaps to frame boundaries.
+- **New-version hint**: on startup fafan checks the latest GitHub release in the
+  background. If a newer tag than the running build exists, a dialog appears
+  with a `Download` button, and a small update button stays in the bottom-right
+  corner. The check fails silently when offline; disable it with
+  `FAFAN_NO_UPDATE_CHECK=1`.
 - **Fast scrubbing**: decoded frames are cached per clip, drag-scrubbing shows
   preview frames, and releasing (or resting on a frame) lands on the exact
   frame. Scrubbing pauses the group so the review stays frame-accurate.
@@ -294,7 +299,8 @@ Other useful flags:
 For diagnostics, `FAFAN_NO_NV12=1` forces RGBA frame uploads instead of NV12.
 `FAFAN_FRAME_CACHE_MB=N` sets the decoded-frame cache budget per clip (default
 96 MB; `0` disables the cache). `FAFAN_SEQUENCE_FPS=N` sets the playback rate
-for EXR image sequences (default 24).
+for EXR image sequences (default 24). `FAFAN_NO_UPDATE_CHECK=1` skips the
+startup release check.
 
 Generate a small local sample set with:
 
@@ -353,6 +359,7 @@ src/app_board_ui.c  board dropdown/dialog geometry and interaction
 src/app_input.c     keyboard/mouse handling and event dispatch
 src/app_overlay.c   drag-to-overlay gesture, groups and opacity sliders
 src/app_selftest.c  screenshots and automated self test
+src/app_update.c    GitHub release check, update popup and button
 src/render.c        all drawing (items, HUD, help, drop overlay, grid)
 src/media.c         public media API and frame pump
 src/media_decode.c  video worker, frame pool and scrub cache
