@@ -176,7 +176,7 @@ static bool test_mouse(App *a, MediaItem *item)
         return false;
     }
 
-    /* Plain left drag inside a video scrubs by mouse distance. Five frames of
+    /* Right drag inside a video scrubs by mouse distance. Five frames of
        movement must advance five frames, not cover a fraction of the clip. */
     item->time = 0.0;
     item->tick_ns = SDL_GetTicksNS();
@@ -189,7 +189,7 @@ static bool test_mouse(App *a, MediaItem *item)
     float scrub_end = cx + SCRUB_PIXELS_PER_FRAME * 5.0f;
     SDL_zero(e);
     e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    e.button.button = SDL_BUTTON_LEFT;
+    e.button.button = SDL_BUTTON_RIGHT;
     e.button.down = true;
     e.button.clicks = 1;
     e.button.x = scrub_start;
@@ -200,11 +200,11 @@ static bool test_mouse(App *a, MediaItem *item)
     e.motion.x = scrub_end;
     e.motion.y = cy;
     e.motion.xrel = scrub_end - scrub_start;
-    e.motion.state = SDL_BUTTON_LMASK;
+    e.motion.state = SDL_BUTTON_RMASK;
     app_handle_event(a, &e);
     SDL_zero(e);
     e.type = SDL_EVENT_MOUSE_BUTTON_UP;
-    e.button.button = SDL_BUTTON_LEFT;
+    e.button.button = SDL_BUTTON_RIGHT;
     e.button.x = scrub_end;
     e.button.y = cy;
     app_handle_event(a, &e);
@@ -222,9 +222,8 @@ static bool test_mouse(App *a, MediaItem *item)
         return false;
     }
 
-    /* Shift + drag moves the item. */
+    /* Left drag moves the item. */
     float old_x = item->x;
-    SDL_SetModState(SDL_KMOD_SHIFT);
     SDL_zero(e);
     e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
     e.button.button = SDL_BUTTON_LEFT;
@@ -246,7 +245,6 @@ static bool test_mouse(App *a, MediaItem *item)
     e.button.x = cx + 70.0f;
     e.button.y = cy;
     app_handle_event(a, &e);
-    SDL_SetModState(SDL_KMOD_NONE);
     test_frame(a, 0);
     if (item->x <= old_x + 0.1f) {
         return false;

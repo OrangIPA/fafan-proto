@@ -586,7 +586,6 @@ void app_handle_event(App *a, const SDL_Event *event)
             break;
         }
         if (event->button.button == SDL_BUTTON_LEFT) {
-            a->shift_click_item = NULL;
             a->scrub_from_bar = false;
             SDL_FRect board_button;
             app_board_button_rect(a, &board_button);
@@ -679,28 +678,16 @@ void app_handle_event(App *a, const SDL_Event *event)
                     break;
                 }
                 if (shift) {
-                    /* Shift-drag moves the selection. Defer the shift-click
-                       toggle so dragging an already selected item doesn't
-                       deselect it before the move starts. */
-                    a->shift_click_item = hit;
-                    a->shift_click_was_selected = hit->selected;
+                    app_toggle_selection(a, hit);
                     if (!hit->selected) {
-                        hit->selected = true;
+                        break;
                     }
-                    a->anchor = hit;
-                    app_begin_move(a, hit, mx, my);
-                } else {
-                    if (!hit->selected) {
-                        app_clear_selection(a);
-                        hit->selected = true;
-                    }
-                    a->anchor = hit;
-                    if (hit->is_video) {
-                        app_begin_scrub(a, hit, mx, false);
-                    } else {
-                        app_begin_move(a, hit, mx, my);
-                    }
+                } else if (!hit->selected) {
+                    app_clear_selection(a);
+                    hit->selected = true;
                 }
+                a->anchor = hit;
+                app_begin_move(a, hit, mx, my);
             } else {
                 bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                 if (!shift) {
@@ -708,8 +695,17 @@ void app_handle_event(App *a, const SDL_Event *event)
                 }
                 app_begin_marquee(a, mx, my, shift);
             }
-        } else if (event->button.button == SDL_BUTTON_MIDDLE ||
-                   event->button.button == SDL_BUTTON_RIGHT) {
+        } else if (event->button.button == SDL_BUTTON_RIGHT) {
+            a->scrub_from_bar = false;
+            MediaItem *hit = app_item_at(a, mx, my);
+            if (hit && hit->is_video) {
+                a->hover = hit;
+                app_begin_scrub(a, hit, mx, false);
+            } else {
+                app_begin_pan(a, mx, my);
+            }
+        } else if (event->button.button == SDL_BUTTON_MIDDLE) {
+            a->scrub_from_bar = false;
             app_begin_pan(a, mx, my);
         }
         break;
@@ -736,14 +732,10 @@ void app_handle_event(App *a, const SDL_Event *event)
                     a->scrub_target = target;
                     app_seek_group_to(a, a->drag_item, target, false);
                 }
-            } else if (a->drag == DRAG_MOVE && !a->drag_moved &&
-                       a->shift_click_item && a->shift_click_was_selected) {
-                app_toggle_selection(a, a->shift_click_item);
             }
             a->drag = DRAG_NONE;
             a->drag_item = NULL;
             a->drag_moved = false;
-            a->shift_click_item = NULL;
             a->scrub_from_bar = false;
             a->scrub_exact_sent = true;
         }

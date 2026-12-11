@@ -86,8 +86,6 @@ typedef struct App {
     float drag_pan_x;
     float drag_pan_y;
     bool drag_moved;
-    MediaItem *shift_click_item;
-    bool shift_click_was_selected;
     bool scrub_from_bar;
     float marquee_x0;
     float marquee_y0;

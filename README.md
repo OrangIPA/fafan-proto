@@ -151,16 +151,15 @@ avcodec, avutil, swscale, swresample and their codec dependencies).
 
 | Input | Action |
 | --- | --- |
-| Middle / right drag | Pan the board |
+| Left-drag an item | Move the whole selection |
 | Left-drag empty canvas | Box selection |
 | `Shift` + left-drag empty | Box selection (adds to selection) |
-| Left-drag a video | Scrub by drag distance: the same mouse movement steps the same number of frames on every clip; release lands on the exact frame |
-| `Shift` + left-drag a video | Move the whole selection |
-| Left-drag an image | Move the whole selection |
+| Right-drag a video | Scrub by drag distance: the same mouse movement steps the same number of frames on every clip; release lands on the exact frame |
+| Middle drag, right-drag outside a video | Pan the board |
 | Scroll | Zoom around the cursor |
 | `Ctrl` + scroll over an item | Resize that item |
 | Double-click a video | Play / pause its sync group |
-| Drag a video's scrub bar | Scrub: pauses the group, previews while moving, exact frame on release |
+| Left-drag a video's scrub bar | Absolute progress scrub: previews while moving, exact frame on release |
 | Click a clip's speaker badge | Toggle mute, even when the hover HUD is hidden |
 | `T` | Play a short test tone through the current output device |
 | `Space` | Play / pause selected videos (all if nothing is selected) |

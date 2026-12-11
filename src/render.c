@@ -910,15 +910,13 @@ static void render_help(App *a)
 
     draw_text(a->renderer, a->font_ui, "MOUSE", col1, y, COL_ACCENT);
     y += lh + 2.0f;
+    help_line2(a, col1, y, "drag item", "move selection", key_off);
+    y += lh;
     help_line2(a, col1, y, "drag empty", "box select", key_off);
     y += lh;
-    help_line2(a, col1, y, "drag video", "scrub frames", key_off);
+    help_line2(a, col1, y, "right + video", "scrub frames", key_off);
     y += lh;
-    help_line2(a, col1, y, "shift + drag", "move selection", key_off);
-    y += lh;
-    help_line2(a, col1, y, "drag image", "move selection", key_off);
-    y += lh;
-    help_line2(a, col1, y, "middle / right", "pan board", key_off);
+    help_line2(a, col1, y, "middle / right", "pan (outside video)", key_off);
     y += lh;
     help_line2(a, col1, y, "scroll", "zoom at cursor", key_off);
     y += lh;
@@ -927,6 +925,8 @@ static void render_help(App *a)
     help_line2(a, col1, y, "double click", "play / pause", key_off);
     y += lh;
     help_line2(a, col1, y, "speaker badge", "mute / unmute clip", key_off);
+    y += lh;
+    help_line2(a, col1, y, "drag scrub bar", "absolute scrub", key_off);
     y += lh + 14.0f;
 
     draw_text(a->renderer, a->font_ui, "BOARD", col1, y, COL_ACCENT);
