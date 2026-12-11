@@ -573,6 +573,32 @@ void app_overlay_toggle_collapsed(App *a, int group)
     }
 }
 
+/* Softmax is invariant to a constant shift. Keep the largest logit at zero
+   before every edit so the other logits cannot slowly drift into the clamp and
+   block a slider from reaching high or low opacities. */
+static void overlay_recenter_weights(App *a, int group)
+{
+    double max_weight = -HUGE_VAL;
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->overlay_group != group) {
+            continue;
+        }
+        if ((double)m->overlay_weight > max_weight) {
+            max_weight = (double)m->overlay_weight;
+        }
+    }
+    if (!isfinite(max_weight)) {
+        return;
+    }
+    for (int i = 0; i < a->item_count; i++) {
+        MediaItem *m = a->items[i];
+        if (m->overlay_group == group) {
+            m->overlay_weight = (float)((double)m->overlay_weight - max_weight);
+        }
+    }
+}
+
 static void overlay_set_slider(App *a, int group, int index, float value)
 {
     MediaItem *members[64];
@@ -581,6 +607,7 @@ static void overlay_set_slider(App *a, int group, int index, float value)
         return;
     }
     value = fafan_clampf(value, 0.002f, 0.998f);
+    overlay_recenter_weights(a, group);
     double sum_other = 0.0;
     for (int i = 0; i < n; i++) {
         if (i != index) {
@@ -595,7 +622,8 @@ static void overlay_set_slider(App *a, int group, int index, float value)
         return;
     }
     members[index]->overlay_weight =
-        (float)fafan_clampd(logit, -12.0, 12.0);
+        (float)fafan_clampd(logit, -24.0, 24.0);
+    overlay_recenter_weights(a, group);
 }
 
 bool app_overlay_slider_begin(App *a, float x, float y)

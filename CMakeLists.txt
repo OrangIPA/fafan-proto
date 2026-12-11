@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(fafan
-    VERSION 0.1.1
+    VERSION 0.1.2
     DESCRIPTION "fafan - a PureRef-like reference board for images and videos"
     LANGUAGES C)
 

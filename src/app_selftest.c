@@ -451,6 +451,28 @@ static bool test_overlay(App *a)
         return false;
     }
 
+    /* Push both sliders to their maximum in turn; the second pass must still
+       be able to reach the extreme instead of being blocked by the other
+       logit. */
+    SDL_FRect row0, row1, track0, track1;
+    if (!app_overlay_slider_rect(a, src->overlay_group, 0, &row0, &track0) ||
+        !app_overlay_slider_rect(a, src->overlay_group, 1, &row1, &track1)) {
+        return false;
+    }
+    for (int pass = 0; pass < 3; pass++) {
+        SDL_FRect *rowp = pass == 1 ? &row1 : &row0;
+        SDL_FRect *t = pass == 1 ? &track1 : &track0;
+        if (!app_overlay_slider_begin(a, t->x + t->w * 0.999f,
+                                      rowp->y + rowp->h * 0.5f)) {
+            return false;
+        }
+        a->overlay_slider_drag = false;
+    }
+    count = app_overlay_opacities(a, src->overlay_group, opacities, 4);
+    if (count != 2 || opacities[0] < 0.98f || opacities[1] > 0.02f) {
+        return false;
+    }
+
     MediaItem *extra = NULL;
     for (int i = 0; i < a->item_count; i++) {
         MediaItem *m = a->items[i];
