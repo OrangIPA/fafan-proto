@@ -309,12 +309,21 @@ FAFAN_FONT=/usr/share/fonts/.../SomeFont.ttf scripts/make-samples.sh --with-time
 ## How it works
 
 ```
-src/main.c    window, event loop, CLI
-src/app.c     canvas, selection, transport, sync groups, boards, file I/O
-src/render.c  all drawing (items, HUD, help, drop overlay, grid)
-src/media.c   FFmpeg probe/decode, video + audio worker threads, audio streams
-src/font.c    5x7 bitmap font atlas (no SDL_ttf)
-src/util.c    paths, file timestamps, time formatting
+src/main.c          window, event loop, CLI
+src/app.c           lifecycle, shared helpers, audio device, frame update
+src/app_items.c     item geometry, loading, drag & drop batching
+src/app_actions.c   selection, transport, sync groups, view
+src/app_boards.c    board file IO, autosave, board list
+src/app_board_ui.c  board dropdown/dialog geometry and interaction
+src/app_input.c     keyboard/mouse handling and event dispatch
+src/app_selftest.c  screenshots and automated self test
+src/render.c        all drawing (items, HUD, help, drop overlay, grid)
+src/media.c         public media API and frame pump
+src/media_decode.c  video worker, frame pool and scrub cache
+src/media_audio.c   audio worker and audio stream lifecycle
+src/media_image.c   stream probing and still-image decoding
+src/font.c          5x7 bitmap font atlas (no SDL_ttf)
+src/util.c          paths, file timestamps, time formatting
 ```
 
 - **One video decode thread per video.** The worker decodes ahead into a small

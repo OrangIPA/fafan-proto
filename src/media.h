@@ -11,8 +11,9 @@ typedef struct MediaDecoder MediaDecoder;
  * One image or video on the board.
  *
  * The fields above the "decoder" marker are owned by the app (main thread).
- * The display fields in the middle are written by media.c on the main thread.
- * MediaDecoder is the background decode thread and is private to media.c.
+ * The display fields in the middle are written by the media internals on the
+ * main thread. MediaDecoder is the background decode thread and is private to
+ * the media_*.c implementation files.
  */
 typedef struct MediaItem {
     char *path;       /* full path (UTF-8) */
@@ -44,7 +45,7 @@ typedef struct MediaItem {
     uint64_t tick_ns;     /* last time this item's clock was advanced */
     int sync_group;       /* 0 = independent, otherwise group id */
 
-    /* Display state, maintained by media.c */
+    /* Display state, maintained by the media internals */
     SDL_Texture *texture;
     int tex_w, tex_h;
     bool tex_ready;

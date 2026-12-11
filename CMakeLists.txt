@@ -95,8 +95,17 @@ endif()
 add_executable(fafan
     src/main.c
     src/app.c
+    src/app_items.c
+    src/app_actions.c
+    src/app_boards.c
+    src/app_board_ui.c
+    src/app_input.c
+    src/app_selftest.c
     src/render.c
     src/media.c
+    src/media_decode.c
+    src/media_audio.c
+    src/media_image.c
     src/font.c
     src/util.c)
 
